@@ -106,6 +106,7 @@ Result<TrajectorySample> SmoothAxisTrajectory::sample(double t) const {
 }
 
 ///////////////////////////////////////////////////////////////////////
+// private implementations
 // compute errors, three contributions, their sum, and yaw passthrough.
 // Return {Status::ok, output} only when your calculation is complete
 // does not include gravity
@@ -118,7 +119,6 @@ Result<PdOutput> PdController::compute_impl(const TranslationalState& state,
   // and takes in the trajectory sample
   // which gives postion, velocity, acceleration, yaw, and yaw rate
   
-  // I'll just contruct all the parts indivually
   // start with the position error
   // e_p,i = p_d,i - p-hat_i
   Vec3 position_errors{};
@@ -215,10 +215,11 @@ Result<TrajectorySample> HoldTrajectory::sample_impl(double elapsed_s) const {
 
 // this method does quintic translation with analytic derivatives
 // for t >= duration_s return the final hold, negative time is rejected by the wrapper
-// basically: move a specified distance along one axis over T seconds, start and finish at rest
+// basicallys move a specified distance along one axis over T seconds, start and finish at rest
 Result<TrajectorySample> SmoothAxisTrajectory::sample_impl(double elapsed_s) const {
   // start the sample trajectory object
   TrajectorySample sample{};
+  // save its members
   sample.position = this->config_.start;
   sample.yaw = this->config_.yaw;
   sample.yaw_rate = 0.0; // the deriviative of yaw is going to be zero
@@ -228,7 +229,7 @@ Result<TrajectorySample> SmoothAxisTrajectory::sample_impl(double elapsed_s) con
     // I'll use the quintic time-scaling polynomial
     // first normalize time elapsed with the total duration
     const double normalized_time = elapsed_s / this->config_.duration_s;
-    // now time is on a scale from 0 to 1 during movement
+    // now the time is on a scale from 0 to 1 during movement
 
     // generate some powers
     const double tau2 = std::pow(normalized_time, 2);

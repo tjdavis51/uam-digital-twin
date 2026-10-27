@@ -1,0 +1,22 @@
+<?xml version="1.0"?>
+<package format="3">
+  <name>uam_px4</name>
+  <version>0.1.0</version>
+  <description>PX4-specific state and command adapters for UAM research.</description>
+  <maintainer email="tjdavis@users.noreply.github.com">TJ Davis</maintainer>
+  <license>LicenseRef-Proprietary</license>
+
+  <!-- ament provides the ROS CMake build integration -->
+  <buildtool_depend>ament_cmake</buildtool_depend>
+
+  <!-- these packages supply the C++ headers, libraries, and message types -->
+  <depend>rclcpp</depend>
+  <depend>px4_msgs</depend>
+  <depend>uam_interfaces</depend>
+  <depend>std_srvs</depend>
+  <depend>std_msgs</depend>
+  <depend>uam_core</depend>
+
+  <!-- tell ROS tooling which build system this package uses -->
+  <export><build_type>ament_cmake</build_type></export>
+</package>

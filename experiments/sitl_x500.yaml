@@ -1,0 +1,54 @@
+# simulation starting values, NOT physical-aircraft approval or tuned UAM gains
+# all three nodes use the same clock, state timeout, bounds and command limits
+
+# this wildcard section supplies shared startup parameters
+/**:
+  ros__parameters:
+
+    # use system time aligned through DDS, not the Gazebo simulation clock
+    use_sim_time: false
+
+    # reject old state and commands instead of continuing to use them
+    state_timeout_s: 0.25
+    command_timeout_s: 0.15
+
+    # workspace bounds are ENU meters, the small negative z allowance covers ground noise
+    minimum_position_m: [-5.0, -5.0, -0.5]
+    maximum_position_m: [5.0, 5.0, 5.0]
+    maximum_speed_m_s: 2.0
+
+    # limit the horizontal vector magnitude and vertical component separately
+    horizontal_acceleration_m_s2: 1.0
+    vertical_acceleration_m_s2: 1.0
+
+# health metadata arrives more slowly than the odometry stream
+state_adapter:
+  ros__parameters:
+    health_timeout_s: 2.0
+    maximum_stream_skew_s: 0.1
+
+# these are starting gains for the simulator, with one entry per world axis
+controller:
+  ros__parameters:
+    kp: [1.0, 1.0, 1.0]
+    kv: [1.5, 1.5, 1.5]
+
+    # axis 0 is x, axis 1 is y, axis 2 is z
+    # move this distance over the given duration while holding the other axes
+    axis: 0
+    displacement_m: 0.5
+    duration_s: 6.0
+
+# the hardware profile is deliberately not enabled by this initial release
+command_adapter:
+  ros__parameters:
+    # flight enabling is a launch argument; the C++ default is false
+    backend: sitl
+
+    # match the MAVLink system ID of the intended PX4 instance
+    target_system: 1
+    takeoff_height_m: 1.0
+
+    # if the supervisor disappears, stop the offboard stream and request landing
+    lease_timeout_s: 1.0
+    maximum_yaw_rate_rad_s: 0.5

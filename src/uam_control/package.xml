@@ -1,0 +1,31 @@
+<?xml version="1.0"?>
+<package format="3">
+  <name>uam_control</name>
+  <version>0.1.0</version>
+  <description>ROS runtime wrapper for the backend-independent UAM controller.</description>
+  <maintainer email="tjdavis@users.noreply.github.com">TJ Davis</maintainer>
+  <license>LicenseRef-Proprietary</license>
+
+  <!-- ament provides the ROS CMake build integration -->
+  <buildtool_depend>ament_cmake</buildtool_depend>
+
+  <!-- these packages supply the C++ headers, libraries, and message types -->
+  <depend>rclcpp</depend>
+  <depend>uam_core</depend>
+  <depend>uam_interfaces</depend>
+  <depend>std_srvs</depend>
+  <depend>std_msgs</depend>
+
+  <!-- these packages are also needed when launching and supervising experiments -->
+  <exec_depend>launch_ros</exec_depend>
+  <exec_depend>ament_index_python</exec_depend>
+  <exec_depend>python3-yaml</exec_depend>
+  <exec_depend>rclpy</exec_depend>
+  <exec_depend>rcl_interfaces</exec_depend>
+  <exec_depend>px4_msgs</exec_depend>
+  <exec_depend>uam_px4</exec_depend>
+  <exec_depend>rosbag2_transport</exec_depend>
+
+  <!-- tell ROS tooling which build system this package uses -->
+  <export><build_type>ament_cmake</build_type></export>
+</package>
