@@ -13,7 +13,7 @@ using Vec3 = std::array<double, 3>;
 enum class Status { ok, invalid_input, invalid_configuration, not_implemented };
 
 // make a Result struct, it can have a status and an optional value associated
-// No value means no command/reference is available. Callers must never substitute zeros.
+// no value means no command/reference is available and callers must never substitute zeros
 template <typename T> struct Result {
   Status status{Status::not_implemented};
   std::optional<T> value{};
@@ -68,6 +68,7 @@ struct PdOutput {
 struct HoldConfig { 
   Vec3 position{}; // desired postion
   double yaw{0.0}; // desired heading 
+  double duration_s{1.0}; // segment duration, sampling afterward still holds this position
 };
 
 // holds the settings for a trajectory that moves smoothly along one
@@ -78,6 +79,32 @@ struct SmoothAxisConfig {
   double displacement{0.0}; // distance to travel along that axis in meters
   double duration_s{1.0}; // time allowed for the movement
   double yaw{0.0}; // heading to maintain throughout the movement in radians
+};
+
+// straight motion between two positions, with all three axes finishing together
+// start and end use the same world frame as the controller state
+struct SmoothTranslationConfig {
+  Vec3 start{};
+  Vec3 end{};
+  double duration_s{1.0};
+  double yaw{0.0};
+};
+
+bool valid(const SmoothTranslationConfig& config);
+
+// every trajectory shares this interface, regardless of its path shape
+// sample checks the time and the returned numbers before exposing a reference
+// duration describes when the planned segment ends, not when sampling must stop
+class Trajectory {
+ public:
+  virtual ~Trajectory() = default;
+
+  Result<TrajectorySample> sample(double elapsed_s) const;
+  virtual double duration_s() const = 0;
+
+ protected:
+  // derived classes supply the mathematics while the wrapper stays shared
+  virtual Result<TrajectorySample> sample_impl(double elapsed_s) const = 0;
 };
 
 // function definitions
@@ -116,25 +143,25 @@ class PdController {
 };
 
 // class for maintaining one desired position
-class HoldTrajectory {
+class HoldTrajectory : public Trajectory {
 
  public:
   // constructor taking in the config
   explicit HoldTrajectory(HoldConfig config);
 
   // public interface for taking in a trajectory and sending it on it
-  Result<TrajectorySample> sample(double elapsed_s) const;
+  double duration_s() const override { return config_.duration_s; }
 
  private:
   // the actual implementation for holding the drone on a trajectory
-  Result<TrajectorySample> sample_impl(double elapsed_s) const;
+  Result<TrajectorySample> sample_impl(double elapsed_s) const override;
 
   // stores the input config
   HoldConfig config_;
 };
 
 // class for moving between positions on 1 axis
-class SmoothAxisTrajectory {
+class SmoothAxisTrajectory : public Trajectory {
  public:
   // moves to a new position, starting from zero velocity, varies, then back to zero
   
@@ -142,14 +169,28 @@ class SmoothAxisTrajectory {
   explicit SmoothAxisTrajectory(SmoothAxisConfig config);
 
   // runs the desired trajectory
-  Result<TrajectorySample> sample(double elapsed_s) const;
+  double duration_s() const override { return config_.duration_s; }
  private:
 
   // actual implementation, hidden
-  Result<TrajectorySample> sample_impl(double elapsed_s) const;
+  Result<TrajectorySample> sample_impl(double elapsed_s) const override;
 
   // member to save the given config
   SmoothAxisConfig config_;
+};
+
+// this is the new XYZ trajectory, the PD controller consumes its usual sample
+class SmoothTranslationTrajectory : public Trajectory {
+ public:
+  explicit SmoothTranslationTrajectory(SmoothTranslationConfig config);
+
+  double duration_s() const override { return config_.duration_s; }
+
+ private:
+  // your implementation TODOs are in core.cpp, the interface is ready to use
+  Result<TrajectorySample> sample_impl(double elapsed_s) const override;
+
+  SmoothTranslationConfig config_;
 };
 
 }  // end namespace uam_core

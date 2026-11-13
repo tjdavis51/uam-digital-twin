@@ -1,0 +1,6 @@
+# Motive streaming is confirmed Z-up by the operator
+# preserve the incoming world coordinates for this diagnostic preview
+# marker-body alignment and geographic heading are still unverified
+world_rotation_wxyz: [1.0, 0.0, 0.0, 0.0]
+preview_frame: mocap_z_up_preview
+timeout_s: 0.25

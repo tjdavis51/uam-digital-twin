@@ -1,0 +1,29 @@
+# the input is already right-handed Z-up from Motive's streaming conversion
+input_topic: /vrpn_mocap/TJ_aerial_manipulator/pose
+origin_world_m: [0.0, 0.0, 0.0]
+
+# rotation taking aircraft FRD vectors into the tracked marker body's axes
+# hand-checked roll, pitch and yaw on 2026-10-29; this alignment assumes the marker axes are aircraft forward, left, up
+# verify by rotating the aircraft before enabling PX4 output
+body_frd_to_marker_wxyz: [0.0, 1.0, 0.0, 0.0]
+
+# vector from marker origin to aircraft reference point, expressed in marker axes
+# we correct this in software, so do not apply the same offset again in PX4
+# Motive pivot was moved using spherical placement, then located by the operator
+# new pivot is about 1.15-1.25 inches above the enclosure top
+# adding half the roughly 0.5-inch enclosure height gives 35.6-38.1 mm
+# use 37 mm provisionally to the enclosure center, not a confirmed IMU location
+# X and Y remain approximate; save this exact rigid-body definition in Motive
+marker_to_reference_m: [0.0, 0.0, -0.037]
+timeout_s: 0.25
+
+# explicit commissioning gates, not automatic claims of calibration
+# operator repeated post-pivot position and orientation checks successfully
+alignment_verified: true
+offset_verified: false
+tracking_loss_verified: true
+# odometry fields match firmware; DDS time sync and ROS timestamp domain checked
+px4_interface_and_clock_verified: true
+
+# unknown uncertainty is sent as NaN, never as zero measurement error
+# PX4 noise settings must be inspected before fusion is enabled

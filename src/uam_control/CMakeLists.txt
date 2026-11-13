@@ -26,7 +26,8 @@ install(TARGETS controller_node DESTINATION lib/${PROJECT_NAME})
 
 # install launch and configuration files alongside the package
 install(DIRECTORY launch DESTINATION share/${PROJECT_NAME})
-install(FILES ../../experiments/sitl_x500.yaml DESTINATION share/${PROJECT_NAME}/config)
+install(DIRECTORY ../../experiments/sitl ../../experiments/hardware
+  DESTINATION share/${PROJECT_NAME}/config)
 
 # register package metadata with the ROS package index
 ament_package()

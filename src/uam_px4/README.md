@@ -12,7 +12,7 @@ is disabled by default. This first release enables actuation only for SITL.
 The classes live in their executable source files; the reusable conversion
 functions have a header under `include/uam_px4`.
 
-See [the runtime guide](../../docs/SETUP_AND_RUN.md) for exact topic names, services,
+See [the runtime guide](../../docs/EXPERIMENT_RUNNER.md) for exact topic names, services,
 parameter conventions, build steps, and the tested simulation sequence. The
 pinned `px4_msgs` support workspace must be sourced for the build. Hardware
 compatibility and flight approval remain separate work.

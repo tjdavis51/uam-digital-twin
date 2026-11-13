@@ -1,0 +1,10 @@
+# endpoints are absolute odom coordinates, yaw stays fixed across the sequence
+# the controller starts from the preceding planned endpoint, never a fresh estimate
+string segment_id
+string trajectory_type
+uint32 frame_epoch
+geometry_msgs/Point endpoint
+float64 duration_s
+---
+bool success
+string message

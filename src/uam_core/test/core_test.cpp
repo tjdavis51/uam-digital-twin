@@ -125,11 +125,63 @@ void smooth() {
   }
 }
 
+// test through the common interface just as the future ROS node will use it
+void translation_contract() {
+  HoldTrajectory hold_path({{1, 2, 3}, .2, 4});
+  const Trajectory& hold_base = hold_path;
+  near(hold_base.duration_s(), 4);
+  near(value(hold_base.sample(10)).position, {1, 2, 3});
+  SmoothTranslationTrajectory path({{1, 2, 3}, {3, -2, 3}, 4, .3});
+  const Trajectory& base = path;
+  near(base.duration_s(), 4);
+  for (double t : {-1.0, std::numeric_limits<double>::infinity(),
+                   std::numeric_limits<double>::quiet_NaN()}) {
+    auto r = base.sample(t);
+    require(r.status == Status::invalid_input && !r.value, "invalid time rejected");
+  }
+  require(!valid(SmoothTranslationConfig{{}, {}, 0, 0}), "zero duration rejected");
+  require(!valid(HoldConfig{{}, 0, -1}), "negative hold duration rejected");
+  bool threw = false;
+  try { SmoothTranslationTrajectory bad({{}, {}, -1, 0}); }
+  catch (const std::invalid_argument&) { threw = true; }
+  require(threw, "invalid configuration throws");
+}
+
+// unfinished mathematics is reported as skipped, never as a successful calculation
+void translation() {
+  SmoothTranslationTrajectory path({{1, 2, 3}, {3, -2, 3}, 4, .3});
+  auto start = value(path.sample(0));
+  near(start.position, {1, 2, 3}); near(start.velocity, {}); near(start.acceleration, {});
+  auto middle = value(path.sample(2));
+  near(middle.position, {2, 0, 3}); near(middle.velocity, {.9375, -1.875, 0});
+  near(middle.acceleration, {});
+  for (double t : {4.0, 20.0}) {
+    auto end = value(path.sample(t));
+    near(end.position, {3, -2, 3}); near(end.velocity, {}); near(end.acceleration, {});
+    near(end.yaw, .3); near(end.yaw_rate, 0);
+  }
+  const double dt = 1e-4;
+  for (double t : {.4, 1.3, 3.7}) {
+    auto a = value(path.sample(t - dt));
+    auto b = value(path.sample(t));
+    auto c = value(path.sample(t + dt));
+    for (unsigned i = 0; i < 3; i++) {
+      near((c.position[i] - a.position[i]) / (2 * dt), b.velocity[i], 1e-6);
+      near((c.velocity[i] - a.velocity[i]) / (2 * dt), b.acceleration[i], 1e-6);
+    }
+  }
+  SmoothTranslationTrajectory stationary({{1, 2, 3}, {1, 2, 3}, 2, 0});
+  auto still = value(stationary.sample(1));
+  near(still.position, {1, 2, 3}); near(still.velocity, {}); near(still.acceleration, {});
+}
+
 int main(int argc, char** argv) {
   try {
     require(argc == 2, "expected test name");
     std::string test = argv[1];
     if (test == "contract") contract();
+    else if (test == "translation_contract") translation_contract();
+    else if (test == "translation") translation();
     else if (test == "pd") pd();
     else if (test == "hold") hold();
     else if (test == "smooth") smooth();

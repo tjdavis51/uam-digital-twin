@@ -14,6 +14,7 @@
 #include <uam_interfaces/msg/estimated_state.hpp>
 #include <uam_interfaces/msg/trajectory_reference.hpp>
 #include <vector>
+#include <uam_interfaces/srv/start_segment.hpp>
 
 namespace uam_control {
 
@@ -26,6 +27,7 @@ class ControllerNode : public rclcpp::Node {
   using Command = uam_interfaces::msg::AccelerationYawCommand;
   using Reference = uam_interfaces::msg::TrajectoryReference;
   using Diagnostics = uam_interfaces::msg::ControllerDiagnostics;
+  using StartSegment = uam_interfaces::srv::StartSegment;
   using Trigger = std_srvs::srv::Trigger;
   using Clock = std::chrono::steady_clock;
 
@@ -53,16 +55,6 @@ public:
     timeout_ = positive("state_timeout_s", 0.25);
     ttl_ = positive("command_timeout_s", 0.15);
 
-    // the trajectory is configured here, but it does not start until the run service is called
-    duration_ = positive("duration_s", 6.0);
-    displacement_ = declare_parameter("displacement_m", 0.5);
-    axis_ = declare_parameter("axis", 0);
-    if (axis_ < 0 || axis_ > 2 || !std::isfinite(displacement_))
-      throw std::invalid_argument("Invalid trajectory");
-    // the quintic's maximum speed is 1.875 * distance / duration
-    if (1.875 * std::abs(displacement_) / duration_ > speed_)
-      throw std::invalid_argument("Reference exceeds speed limit");
-
     // save the newest estimate whenever a message arrives
     // [this] lets the lambda access this object, much like a normal member method
     // we also save monotonic receipt time so a stalled stream cannot look healthy
@@ -87,6 +79,10 @@ public:
     hold_service_ = create_service<Trigger>(
         "/uam/controller/hold", [this](const std::shared_ptr<Trigger::Request>,
                                        std::shared_ptr<Trigger::Response> r) {
+          if (active_) {
+            r->message = "Stop the controller before capturing a new initial hold";
+            return;
+          }
           if (!state_ok()) {
             r->message = "Fresh valid state required";
             return;
@@ -106,39 +102,24 @@ public:
           // remember which continuous estimator frame this target belongs to
           // a later reset means we can no longer assume the old target has the same meaning
           epoch_ = state_->frame_epoch;
-          hold_ = std::make_unique<uam_core::HoldTrajectory>(
+          trajectory_ = std::make_unique<uam_core::HoldTrajectory>(
               uam_core::HoldConfig{start_, yaw_});
           active_ = true;
-          moving_ = false;
+          started_ = Clock::now();
+          segment_id_ = "initial_hold";
+          trajectory_type_ = "hold";
+          endpoint_ = start_;
           fault_.clear();
           r->success = true;
           r->message = "Hold initialized from current estimate";
         });
 
-    // only start a move from an already initialized hold
-    // check the endpoint before allocating the trajectory and starting its clock
-    run_service_ = create_service<Trigger>(
-        "/uam/controller/run", [this](const std::shared_ptr<Trigger::Request>,
-                                      std::shared_ptr<Trigger::Response> r) {
-          if (!active_ || moving_ || !state_ok() ||
-              state_->frame_epoch != epoch_) {
-            r->message = "Initialize a healthy hold before starting";
-            return;
-          }
-          auto end = start_;
-          end[axis_] += displacement_;
-          if (!uam_core::inside_box(end, lower_, upper_)) {
-            r->message = "Endpoint outside bounds";
-            return;
-          }
-          // start from the existing hold reference, not a new moving estimate
-          trajectory_ = std::make_unique<uam_core::SmoothAxisTrajectory>(
-              uam_core::SmoothAxisConfig{start_, static_cast<unsigned>(axis_),
-                                         displacement_, duration_, yaw_});
-          started_ = Clock::now();
-          moving_ = true;
-          r->success = true;
-          r->message = "Trajectory started";
+    // segment requests contain intent, while this node owns the 50 Hz trajectory clock
+    segment_service_ = create_service<StartSegment>(
+        "/uam/controller/start_segment",
+        [this](const std::shared_ptr<StartSegment::Request> request,
+               std::shared_ptr<StartSegment::Response> response) {
+          start_segment(*request, *response);
         });
 
     // stopping means no more controller commands, not a zero acceleration command
@@ -147,7 +128,7 @@ public:
         "/uam/controller/stop", [this](const std::shared_ptr<Trigger::Request>,
                                        std::shared_ptr<Trigger::Response> r) {
           active_ = false;
-          moving_ = false;
+          trajectory_.reset();
           r->success = true;
           r->message = "Controller output stopped";
         });
@@ -161,6 +142,77 @@ public:
   }
 
 private:
+  // reject a request without interrupting the reference that is already running
+  void start_segment(const StartSegment::Request &request, StartSegment::Response &response) {
+    if (!active_ || !state_ok() || request.frame_epoch != epoch_ || state_->frame_epoch != epoch_) {
+      response.message = "Initialize a healthy hold in the current frame first";
+      return;
+    }
+    const double elapsed = std::chrono::duration<double>(Clock::now() - started_).count();
+    if (elapsed < trajectory_->duration_s()) {
+      response.message = "Previous segment has not finished";
+      return;
+    }
+    if (request.segment_id.empty() || request.segment_id == segment_id_ ||
+        !std::isfinite(request.duration_s) || request.duration_s <= 0) {
+      response.message = "New segment id and positive finite duration required";
+      return;
+    }
+    uam_core::Vec3 end{request.endpoint.x, request.endpoint.y, request.endpoint.z};
+    if (!uam_core::finite_vector(end) || !uam_core::inside_box(end, lower_, upper_)) {
+      response.message = "Endpoint is invalid or outside bounds";
+      return;
+    }
+    const uam_core::Vec3 position{state_->position.x, state_->position.y, state_->position.z};
+    const uam_core::Vec3 velocity{state_->velocity.x, state_->velocity.y, state_->velocity.z};
+    uam_core::Vec3 error{}, displacement{};
+    for (unsigned i = 0; i < 3; i++) {
+      error[i] = position[i] - endpoint_[i];
+      displacement[i] = end[i] - endpoint_[i];
+    }
+    if (!uam_core::finite_vector(position) || !uam_core::finite_vector(velocity) ||
+        uam_core::magnitude(error) >= 0.15 ||
+        uam_core::magnitude(velocity) >= 0.2) {
+      response.message = "Settle at the previous endpoint before starting another segment";
+      return;
+    }
+    std::unique_ptr<uam_core::Trajectory> next;
+    try {
+      if (request.trajectory_type == "hold") {
+        if (uam_core::magnitude(displacement) > 1e-9) {
+          response.message = "Hold must retain the previous endpoint";
+          return;
+        }
+        next = std::make_unique<uam_core::HoldTrajectory>(
+            uam_core::HoldConfig{endpoint_, yaw_, request.duration_s});
+      } else if (request.trajectory_type == "smooth_move") {
+        const double peak_speed = 1.875 * uam_core::magnitude(displacement) / request.duration_s;
+        const double factor = (10 * std::sqrt(3.0) / 3) / request.duration_s / request.duration_s;
+        if (!std::isfinite(factor) || !std::isfinite(peak_speed) || peak_speed > speed_ ||
+            factor * std::hypot(displacement[0], displacement[1]) >= horizontal_ ||
+            factor * std::abs(displacement[2]) >= vertical_) {
+          response.message = "Reference exceeds speed or acceleration limits";
+          return;
+        }
+        next = std::make_unique<uam_core::SmoothTranslationTrajectory>(
+            uam_core::SmoothTranslationConfig{endpoint_, end, request.duration_s, yaw_});
+      } else {
+        response.message = "Unknown trajectory type";
+        return;
+      }
+    } catch (const std::exception &error) {
+      response.message = error.what();
+      return;
+    }
+    trajectory_ = std::move(next);
+    endpoint_ = end;
+    segment_id_ = request.segment_id;
+    trajectory_type_ = request.trajectory_type;
+    started_ = Clock::now();
+    response.success = true;
+    response.message = "Segment accepted";
+  }
+
   // turn a variable-length ROS parameter array into our fixed three-element vector
   uam_core::Vec3 vector_parameter(const std::string &name,
                                   std::vector<double> initial) {
@@ -200,7 +252,7 @@ private:
   // a new hold request is needed to explicitly initialize control again
   void fail(const std::string &reason) {
     active_ = false;
-    moving_ = false;
+    trajectory_.reset();
     fault_ = reason;
 
     // a rejected update still gets a diagnostic message, but never a usable command
@@ -235,7 +287,7 @@ private:
 
     // report the current phase even when no control command is being produced
     std_msgs::msg::String status;
-    status.data = active_ ? (moving_ ? "trajectory" : "hold")
+    status.data = active_ ? trajectory_type_
                           : (fault_.empty() ? "idle" : "fault: " + fault_);
     status_pub_->publish(status);
     if (!active_)
@@ -257,10 +309,8 @@ private:
     }
     // time tells the trajectory where we WANT to be. Measured state tells
     // the PD controller how far we are from that moving target
-    const double elapsed =
-        moving_ ? std::chrono::duration<double>(steady - started_).count() : 0;
-    auto sampled =
-        moving_ ? trajectory_->sample(elapsed) : hold_->sample(elapsed);
+    const double elapsed = std::chrono::duration<double>(steady - started_).count();
+    auto sampled = trajectory_->sample(elapsed);
     if (sampled.status != uam_core::Status::ok || !sampled.value) {
       fail("Trajectory calculation failed");
       return;
@@ -286,6 +336,10 @@ private:
     ref.sequence_id = ++sequence_;
     ref.frame_epoch = epoch_;
     ref.trajectory_time_s = elapsed;
+    ref.segment_id = segment_id_;
+    ref.trajectory_type = trajectory_type_;
+    ref.duration_s = trajectory_->duration_s();
+    ref.segment_complete = elapsed >= trajectory_->duration_s();
     ref.valid_until = expiry;
     ref.position.x = sample.position[0];
     ref.position.y = sample.position[1];
@@ -334,13 +388,11 @@ private:
   // these smart pointers own the numerical objects and clean them up automatically
   // the trajectory objects are constructed when their services are called
   std::unique_ptr<uam_core::PdController> controller_;
-  std::unique_ptr<uam_core::HoldTrajectory> hold_;
-  std::unique_ptr<uam_core::SmoothAxisTrajectory> trajectory_;
-  uam_core::Vec3 lower_, upper_, start_{};
-  double horizontal_, vertical_, speed_, timeout_, ttl_, duration_,
-      displacement_, yaw_{}, last_ros_{};
-  int axis_;
-  bool active_{false}, moving_{false};
+  std::unique_ptr<uam_core::Trajectory> trajectory_;
+  uam_core::Vec3 lower_, upper_, start_{}, endpoint_{};
+  double horizontal_, vertical_, speed_, timeout_, ttl_, yaw_{}, last_ros_{};
+  bool active_{false};
+  std::string segment_id_, trajectory_type_;
   std::string fault_;
   uint32_t epoch_{};
   uint64_t sequence_{};
@@ -355,8 +407,8 @@ private:
   rclcpp::Publisher<Command>::SharedPtr requested_pub_, limited_pub_;
   rclcpp::Publisher<Diagnostics>::SharedPtr diagnostics_pub_;
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr status_pub_;
-  rclcpp::Service<Trigger>::SharedPtr hold_service_, run_service_,
-      stop_service_;
+  rclcpp::Service<Trigger>::SharedPtr hold_service_, stop_service_;
+  rclcpp::Service<StartSegment>::SharedPtr segment_service_;
   rclcpp::TimerBase::SharedPtr timer_;
 };
 } // namespace uam_control

@@ -55,13 +55,30 @@ bool valid(const PdConfig& c) {
 }
 
 // checks if a hold config is valid
-bool valid(const HoldConfig& c) { return finite(c.position) && std::isfinite(c.yaw); }
+bool valid(const HoldConfig& c) { return finite(c.position) && std::isfinite(c.yaw)
+    && std::isfinite(c.duration_s) && c.duration_s > 0.0; }
 
 // check if a smooth axis config is valid
 bool valid(const SmoothAxisConfig& c) {
   return finite(c.start) && c.axis < 3 && std::isfinite(c.displacement)
       && std::isfinite(c.duration_s) && c.duration_s > 0.0 && std::isfinite(c.yaw)
       && std::isfinite(c.start[c.axis] + c.displacement);
+}
+
+// reject invalid endpoints and displacements before creating a trajectory
+bool valid(const SmoothTranslationConfig& c) {
+  if (!finite(c.start) || !finite(c.end) || !std::isfinite(c.yaw)
+      || !std::isfinite(c.duration_s) || c.duration_s <= 0.0) return false;
+
+  for (std::size_t i = 0; i < 3; i++) {
+    if (!std::isfinite(c.end[i] - c.start[i])) return false;
+  }
+  return true;
+}
+
+SmoothTranslationTrajectory::SmoothTranslationTrajectory(SmoothTranslationConfig c)
+    : config_(c) {
+  if (!valid(c)) throw std::invalid_argument("Invalid smooth-translation configuration");
 }
 
 // constructor definition for PD controller
@@ -89,18 +106,9 @@ Result<PdOutput> PdController::compute(const TranslationalState& state,
   return checked(compute_impl(state, reference));
 }
 
-// public wrapper for the sample method, checks if the input is good
-// if so then it runs the sample and checks if the output is good
-// runs for the hold trajectory
-Result<TrajectorySample> HoldTrajectory::sample(double t) const {
-  if (!std::isfinite(t) || t < 0.0) return {Status::invalid_input, std::nullopt};
-  return checked(sample_impl(t));
-}
-
-// public wrapper for the sample method, checks if the input is good
-// if so then it runs the sample and checks if the output is good
-// runs for the smooth axis trajectory
-Result<TrajectorySample> SmoothAxisTrajectory::sample(double t) const {
+// all trajectory classes inherit this wrapper, so validation stays in one place
+// calling sample_impl dispatches to the actual trajectory object's mathematics
+Result<TrajectorySample> Trajectory::sample(double t) const {
   if (!std::isfinite(t) || t < 0.0) return {Status::invalid_input, std::nullopt};
   return checked(sample_impl(t));
 }
@@ -274,4 +282,65 @@ Result<TrajectorySample> SmoothAxisTrajectory::sample_impl(double elapsed_s) con
 
   return {Status::ok, sample};
 }
+
+// straight XYZ motion uses one progress polynomial for all three coordinates
+Result<TrajectorySample> SmoothTranslationTrajectory::sample_impl(double elapsed_s) const {  
+  
+  // initialize a trajectory sample with all zeros
+  TrajectorySample sample{};
+
+  // copy over the fixed yaw
+  // velocity, and acceleration will be calculated so everything is just zero except for fixed yaw
+  sample.yaw = this->config_.yaw;
+
+  // check to see if the movement time is over
+  if (elapsed_s >= this->config_.duration_s) {
+    // get the final position
+    sample.position = this->config_.end;
+    // return ok and the end results
+    return {Status::ok, sample};
+  }
+
+  // I'll use the quintic time-scaling polynomial again just like for single axis motion
+  // first normalize time elapsed with the total duration again
+  const double normalized_time = elapsed_s / this->config_.duration_s;
+  // now the time is on a scale from 0 to 1 during movement
+
+  // generate some powers of the normalized time tau
+  const double tau2 = std::pow(normalized_time, 2);
+  const double tau3 = std::pow(normalized_time, 3);
+  const double tau4 = std::pow(normalized_time, 4);
+  const double tau5 = std::pow(normalized_time, 5);
+
+  // use the derived s, s', and s'' from before
+  // desired_position_i = p_0,i + displacement * s(normalized_time)
+  // s(normalized_time = tau) = 10(tau^3) - 15(tau^4) + 6(tau^5)
+  const double s = (10 * tau3) + (-15 * tau4) + (6 * tau5);
+
+  // next solve for the desired velocities
+  // v_d,i = (D / T) * s'(normalized_time)
+  // find s_prime
+  const double s_prime = (30 * tau2) + (-60 * tau3) + (30 * tau4);
+
+  // last solve for the desired accelerations
+  // a_d,i = (D / T^2) * s''(normalized_time)
+  // find s_double_prime
+  const double s_double_prime = (60 * normalized_time) + (-180 * tau2) + (120 * tau3);
+
+  // unlike the old axis trajectory, each coordinate gets its own displacement
+  // a zero displacement simply keeps that coordinate still
+  for (int i=0; i<3; i++) {
+    // get the current displacement for the axis
+    const double displacement = this->config_.end[i] - this->config_.start[i];
+    // use displacement and s to get the position for each axis
+    sample.position[i] = this->config_.start[i] + displacement * s;
+    // use the current displacement to get the velocity for the axis
+    sample.velocity[i] = (displacement / this->config_.duration_s) * s_prime;
+    // use the current displacement to get the acceleration for the axis
+    sample.acceleration[i] = (displacement / this->config_.duration_s / this->config_.duration_s) * s_double_prime;
+  }
+
+  return {Status::ok, sample};
+}
+
 }  // namespace uam_core

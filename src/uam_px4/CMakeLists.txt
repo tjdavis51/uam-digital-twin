@@ -30,5 +30,13 @@ foreach(node state_adapter_node command_adapter_node)
   install(TARGETS ${node} DESTINATION lib/${PROJECT_NAME})
 endforeach()
 
+# use the same forwarding and watchdog code with an explicit hardware build boundary
+add_executable(hardware_command_adapter_node src/command_adapter_node.cpp)
+target_compile_features(hardware_command_adapter_node PRIVATE cxx_std_17)
+target_compile_definitions(hardware_command_adapter_node PRIVATE UAM_HARDWARE_ADAPTER=1)
+ament_target_dependencies(hardware_command_adapter_node rclcpp px4_msgs uam_interfaces std_srvs std_msgs)
+target_link_libraries(hardware_command_adapter_node frame_conversions uam_core::uam_core)
+install(TARGETS hardware_command_adapter_node DESTINATION lib/${PROJECT_NAME})
+
 # register the package so ROS tools can discover it
 ament_package()

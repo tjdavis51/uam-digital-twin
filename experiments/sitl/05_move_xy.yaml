@@ -1,0 +1,58 @@
+# sitl profile, 05_move_xy
+# motion is world-frame ENU; every move starts and ends at rest
+/**:
+  ros__parameters:
+    use_sim_time: false
+    state_timeout_s: 0.25
+    command_timeout_s: 0.15
+    minimum_position_m:
+    - -5.0
+    - -5.0
+    - -0.5
+    maximum_position_m:
+    - 5.0
+    - 5.0
+    - 5.0
+    maximum_speed_m_s: 2.0
+    horizontal_acceleration_m_s2: 1.0
+    vertical_acceleration_m_s2: 1.0
+state_adapter:
+  ros__parameters:
+    health_timeout_s: 2.0
+    maximum_stream_skew_s: 0.1
+controller:
+  ros__parameters:
+    kp:
+    - 1.0
+    - 1.0
+    - 1.0
+    kv:
+    - 1.5
+    - 1.5
+    - 1.5
+command_adapter:
+  ros__parameters:
+    backend: sitl
+    target_system: 1
+    takeoff_height_m: 1.0
+    lease_timeout_s: 1.0
+    maximum_yaw_rate_rad_s: 0.5
+experiment_runner:
+  ros__parameters:
+    settling_timeout_s: 30.0
+    maximum_tracking_error_m: 0.5
+
+# timed segments, with settling checks between them
+segments:
+  - type: hold
+    duration_s: 3.0
+  - type: smooth_move
+    displacement_m: [0.2, 0.1, 0.0]
+    duration_s: 6.0
+  - type: hold
+    duration_s: 2.0
+  - type: smooth_move
+    displacement_m: [-0.2, -0.1, -0.0]
+    duration_s: 6.0
+  - type: hold
+    duration_s: 3.0

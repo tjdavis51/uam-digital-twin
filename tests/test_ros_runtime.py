@@ -95,6 +95,94 @@ class ControllerRuntimeTest(unittest.TestCase):
             rclpy.shutdown()
 
 
+    # verify segment identity, endpoint continuity, rejection, and completion on the real node
+    def test_xyz_sequence(self):
+        from uam_interfaces.srv import StartSegment
+        from uam_interfaces.msg import TrajectoryReference
+        self.assertNotEqual(os.environ.get('ROS_DOMAIN_ID', '0'), '0')
+        rclpy.init()
+        node = Node('segment_test')
+        publisher = node.create_publisher(EstimatedState, '/uam/state', 10)
+        references = []
+        node.create_subscription(TrajectoryReference, '/uam/reference', references.append, 10)
+        process = subprocess.Popen(['ros2', 'run', 'uam_control', 'controller_node'],
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, start_new_session=True)
+        hold = node.create_client(Trigger, '/uam/controller/hold')
+        segment = node.create_client(StartSegment, '/uam/controller/start_segment')
+        state = EstimatedState()
+        state.header.frame_id = 'odom'
+        state.child_frame_id = 'base_link'
+        state.orientation.w = 1.0
+        state.position.z = 1.0
+        state.time_sync_valid = state.attitude_valid = True
+        state.position_xy_valid = state.position_z_valid = True
+        state.velocity_xy_valid = state.velocity_z_valid = True
+        state.frame_epoch = 7
+
+        def pump(seconds):
+            end = time.monotonic() + seconds
+            while time.monotonic() < end:
+                state.header.stamp = node.get_clock().now().to_msg()
+                publisher.publish(state)
+                rclpy.spin_once(node, timeout_sec=.01)
+
+        def call(client, request):
+            future = client.call_async(request)
+            deadline = time.monotonic() + 3
+            while not future.done() and time.monotonic() < deadline:
+                pump(.03)
+            self.assertTrue(future.done())
+            return future.result()
+
+        def request(name, end, duration=2.0, kind='smooth_move', epoch=7):
+            r = StartSegment.Request()
+            r.segment_id = name
+            r.trajectory_type = kind
+            r.frame_epoch = epoch
+            r.endpoint.x, r.endpoint.y, r.endpoint.z = map(float, end)
+            r.duration_s = duration
+            return r
+
+        try:
+            self.assertTrue(hold.wait_for_service(timeout_sec=10))
+            self.assertTrue(segment.wait_for_service(timeout_sec=10))
+            pump(.3)
+            self.assertFalse(call(segment, request('early', [.1, .1, 1])).success)
+            self.assertTrue(call(hold, Trigger.Request()).success)
+            pump(1.1)
+            self.assertFalse(call(segment, request('bad-frame', [.1,.1,1], epoch=8)).success)
+            self.assertFalse(call(segment, request('bad-path', [20,0,1])).success)
+            self.assertFalse(call(segment, request('bad-speed', [.1,.1,1], duration=.01)).success)
+            self.assertFalse(call(segment, request('bad-type', [0,0,1], kind='circle')).success)
+            self.assertTrue(call(segment, request('out', [.1,-.1,1.05])).success)
+            self.assertFalse(call(segment, request('busy', [0,0,1])).success)
+            pump(2.2)
+            self.assertEqual(references[-1].segment_id, 'out')
+            self.assertTrue(references[-1].segment_complete)
+            self.assertAlmostEqual(references[-1].position.x, .1)
+            self.assertAlmostEqual(references[-1].position.y, -.1)
+            self.assertAlmostEqual(references[-1].position.z, 1.05)
+            self.assertAlmostEqual(references[-1].velocity.x, 0)
+            count = len(references)
+            pump(.2)
+            self.assertGreater(len(references), count, 'endpoint reference must continue')
+            state.position.x, state.position.y, state.position.z = .11, -.1, 1.05
+            pump(.1)
+            self.assertTrue(call(segment, request('hold-end', [.1,-.1,1.05], .2, 'hold')).success)
+            pump(.3)
+            self.assertAlmostEqual(references[-1].position.x, .1, msg='do not recapture noisy state')
+            self.assertTrue(call(segment, request('return', [0,0,1])).success)
+            pump(2.2)
+            self.assertEqual(references[-1].segment_id, 'return')
+            self.assertTrue(references[-1].segment_complete)
+            self.assertAlmostEqual(references[-1].position.x, 0)
+        finally:
+            os.killpg(process.pid, signal.SIGINT)
+            process.communicate(timeout=10)
+            node.destroy_node()
+            rclpy.shutdown()
+
+
     # stand in for PX4 status and inspect the adapter outputs without an aircraft
     def test_command_expiry_stops_heartbeat_and_requests_land(self):
         self.assertNotEqual(os.environ.get('ROS_DOMAIN_ID', '0'), '0')

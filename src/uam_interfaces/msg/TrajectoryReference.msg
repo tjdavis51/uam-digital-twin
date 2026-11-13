@@ -9,3 +9,8 @@ geometry_msgs/Vector3 velocity
 geometry_msgs/Vector3 acceleration
 float64 yaw
 float64 yaw_rate
+# identity and completion refer to the reference, not measured aircraft settling
+string segment_id
+string trajectory_type
+float64 duration_s
+bool segment_complete

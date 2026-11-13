@@ -1,7 +1,7 @@
 #pragma once
 
-// Small, ROS-free checks shared by the runtime nodes. Keeping these here lets
-// us test command limits and frame-independent safety rules on the Mac too.
+// Small, ROS-free checks shared by the runtime nodes. Keeping these here allows for
+// testing command limits and frame-independent safety rules on any device
 #include "uam_core/core.hpp"
 #include <algorithm>
 #include <cmath>

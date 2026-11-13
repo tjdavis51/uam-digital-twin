@@ -21,4 +21,4 @@ set -u
 cd "$UAM_PX4_DIR"
 make px4_sitl_default
 
-printf '\nBuild complete. Run %s/scripts/validate_static.sh\n' "$REPO_ROOT"
+printf '\nBuild complete. Run %s/scripts/validate_sitl_static.sh\n' "$REPO_ROOT"

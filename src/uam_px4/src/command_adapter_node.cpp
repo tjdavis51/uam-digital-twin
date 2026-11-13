@@ -42,12 +42,16 @@ public:
       throw std::invalid_argument("v1 uses system time");
     enabled_ = declare_parameter("enable_flight", false);
     backend_ = declare_parameter<std::string>("backend", "sitl");
-    // physical actuation is intentionally not enabled by this first SITL
-    // release. The adapter protocol is reusable; hardware needs a separately
-    // reviewed profile
+    // hardware has its own executable and requires a reviewed commissioning profile
+    // the simulator executable still cannot enable a hardware backend
+#ifdef UAM_HARDWARE_ADAPTER
+    const bool commissioned = declare_parameter("commissioning_complete", false);
+    if (backend_ != "hardware" || (enabled_ && !commissioned))
+      throw std::invalid_argument("Hardware output requires hardware profile and commissioning_complete");
+#else
     if (enabled_ && backend_ != "sitl")
-      throw std::invalid_argument(
-          "Flight enabled only for reviewed SITL profile");
+      throw std::invalid_argument("Flight enabled only for reviewed SITL profile");
+#endif
 
     // load the same motion limits used by the controller, then check them again here
     // a command being published does not by itself make it safe to forward
@@ -142,7 +146,7 @@ public:
     timer_ =
         create_wall_timer(std::chrono::milliseconds(20), [this] { tick(); });
     RCLCPP_WARN(get_logger(), "Flight output %s",
-                enabled_ ? "ENABLED for SITL" : "DISABLED");
+                enabled_ ? backend_.c_str() : "DISABLED");
   }
 
 private:
@@ -233,6 +237,12 @@ private:
   void land(const std::string &reason) {
     // landing uses PX4's auto-land mode. We stop offboard heartbeats
     // immediately. Never force-disarm an airborne aircraft
+    if (status_ok() && (status_->failsafe ||
+        (seen_offboard_ && status_->nav_state != Status::NAVIGATION_STATE_OFFBOARD))) {
+      phase_ = Phase::fault;
+      reason_ = "PX4/operator already left offboard; no landing override";
+      return;
+    }
     phase_ = Phase::landing;
     reason_ = reason;
     landing_started_ = Clock::now();
@@ -368,6 +378,10 @@ private:
       } else if (status_ok() &&
                  status_->nav_state == Status::NAVIGATION_STATE_AUTO_LAND) {
         // px4 accepted landing. Do not keep overriding mode commands
+      } else if (status_ok() && (status_->failsafe ||
+                 status_->nav_state != Status::NAVIGATION_STATE_OFFBOARD)) {
+        phase_ = Phase::fault;
+        reason_ = "Pilot/PX4 selected another mode during landing handover";
       } else if (age(landing_started_) > 5.0) {
         phase_ = Phase::fault;
         reason_ = "Landing mode not confirmed; check PX4 failsafe/operator";
