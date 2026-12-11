@@ -1,10 +1,12 @@
-# Physical flight — takeoff, PD hold, land
+# Physical flight — takeoff, trajectory hold, land
 
 Assume each terminal is already SSHed into the Pi. Start one copy of each process. If terminals 1–4 are already running correctly, leave them running rather than starting duplicates. This is the flight runbook; use [HARDWARE_VALIDATION.md](HARDWARE_VALIDATION.md) for the preceding disarmed tests.
 
+This revision defaults to `tracking_mode: px4_tracking`. Rebuild the project and complete VM → Pi/disarmed validation before using this flight runbook. Changing mode requires restarting the launch.
+
 ## Preflight checklist
 
-- Complete the disarmed state/frame, stationary PD, and timed segment-service checks with flight output disabled
+- Complete the disarmed state/frame, stationary reference, and timed segment-service checks with flight output disabled
 - Verify actual RC takeover and kill-switch operation with propellers removed; have an experienced pilot ready for recovery during flight
 - Review PX4's actual Offboard-loss, RC-loss, position-loss, and battery responses; kill stops motors, it does not land
 - Confirm the current battery/payload is secure and balanced, the arm is parked, and the aircraft runs on battery without the Mac USB tether
@@ -103,9 +105,10 @@ python3 scripts/run_experiment.py --config "$EXPERIMENT" --check-config
 ros2 topic echo /uam/mocap/bridge_status std_msgs/msg/String --once --full-length
 ros2 topic echo /uam/state uam_interfaces/msg/EstimatedState --once
 ros2 topic echo /fmu/out/vehicle_status_v1 px4_msgs/msg/VehicleStatus --once --qos-reliability best_effort
+ros2 topic echo /fmu/out/battery_status px4_msgs/msg/BatteryStatus --once --qos-reliability best_effort
 ```
 
-Confirm fresh bridge data with `started_disarmed: true`, valid state flags, PX4 disarmed, no failsafe, and passing preflight checks. If anything is unresolved, stop here.
+Confirm battery 1 is connected, warning/faults are zero, voltage is plausible, and remaining charge exceeds the configured minimum (0.25 by default). Unknown charge is rejected. Confirm fresh bridge data with `started_disarmed: true`, valid state flags, PX4 disarmed, no failsafe, and passing preflight checks. If anything is unresolved, stop here.
 
 **The next command initiates arming and flight. Run it only when the pilot and space are ready.**
 
@@ -114,7 +117,7 @@ python3 scripts/run_experiment.py --config "$EXPERIMENT" \
   --output "$HOME/bags/hardware" --execute-hardware
 ```
 
-Expect position-controlled takeoff, settled hover, PD hold, then landing and disarming. The configured PD segment lasts 3 seconds; takeoff and settling add time. Look for `segment_started`, `segment_reference_complete`, `segment_settled`, and finally `landed_and_disarmed`.
+Expect position-controlled takeoff, settled hover, PX4 trajectory tracking, then landing and disarming. The adapter reports `tracking`, with no acceleration-only handover. The configured trajectory segment lasts 3 seconds; takeoff and settling add time. Look for `segment_started`, `segment_reference_complete`, `segment_settled`, and finally `landed_and_disarmed`.
 
 For a later reviewed experiment, change `EXPERIMENT=...` in terminals 5 and 6 to the matching numbered filename. Finish and inspect the hold flight before advancing to axis or diagonal moves. Do not edit or switch profiles while airborne.
 
@@ -127,3 +130,11 @@ After touchdown, stopped motors, confirmed disarming, and runner exit, save the 
 ```bash
 sudo shutdown -h now
 ```
+
+## Experiment coordinates
+
+Current profiles explicitly set `trajectory_frame: lab_frd`. Displacements and workspace bounds in these YAML files use the lab's X/right-handed Y/Z-down axes. A positive X displacement follows the lab +X marking; positive Z moves downward. The Z and XYZ example flights use negative Z displacement to climb. `takeoff_height_m` remains a positive upward distance, independent of this coordinate choice.
+
+The launch file and runner share one conversion helper. Internally, project ENU coordinates are `[lab_y, lab_x, -lab_z]`; `/uam/state`, `/uam/reference`, node parameters, and the existing tracking CSV/plots remain in that internal frame. The manifest records the input frame and includes `lab_start`/`lab_endpoint` beside every internal segment endpoint. Original YAML is saved with the run. `project_enu` remains available explicitly for older-style experiments; missing frame declarations are rejected.
+
+Restart the launch after this update; no in-flight frame changes are supported. With output disabled, verify that a lab +X reference increases internal `/uam/reference.position.y`, lab +Y increases internal X, and upward motion increases internal Z. The physical workspace limits have not changed, although their YAML ordering and Z signs have. Direct segment-service requests still use project ENU.

@@ -1,6 +1,6 @@
 # System conventions and interfaces
 
-The trajectory generator supplies desired position, velocity, acceleration, yaw, and yaw rate. The PD controller combines feedforward with position and velocity feedback. PX4 receives acceleration/yaw requests and retains thrust/attitude conversion, attitude/rate control, estimation, and flight management. Gazebo's X500 is a temporary integration fixture, not a validated UAM model. Simcenter is not integrated yet.
+The trajectory generator supplies desired position, velocity, acceleration, yaw, and yaw rate. In default `px4_tracking` mode the adapter forwards this complete reference and PX4 closes position, velocity, attitude and rate feedback. In optional `external_pd` mode our PD computes acceleration and PX4 retains the downstream attitude/rate loops. Gazebo's X500 is a temporary integration fixture, not a validated UAM model. Simcenter is not integrated yet.
 
 ## Versions and build environments
 
@@ -49,19 +49,30 @@ Mocap configuration lives in `config/mocap/bridge.yaml` and `preview.yaml`. The 
 | PX4 → state adapter | Odometry, local position, status, synchronization/health telemetry |
 | State adapter → controller and command adapter | `/uam/state` (`EstimatedState`) |
 | Controller → recorder/runner | `/uam/reference`, `/uam/controller/diagnostics`, `/uam/controller/status` |
-| Controller → command adapter | `/uam/command/limited` (`AccelerationYawCommand`) |
-| Controller → recorder | `/uam/command/requested`, before acceleration limits |
+| Controller → command adapter | `/uam/reference` in PX4 mode; `/uam/command/limited` in external PD mode |
+| Controller → recorder | `/uam/command/requested`, before acceleration limits, external PD only |
+| PX4 → adapter and runner | `/fmu/out/battery_status`, hardware battery readiness and in-flight monitoring |
 | Command adapter → PX4 | `/fmu/in/trajectory_setpoint`, `/fmu/in/offboard_control_mode`, `/fmu/in/vehicle_command` |
 | Plot sender → native Mac PlotJuggler | UDP JSON, port 9870 |
 
-Physical DDS transport is GPIO `/dev/ttyAMA0` to TELEM2 at 2,000,000 baud. SITL uses UDP, normally port 8888. Hardware local-position telemetry is `/fmu/out/vehicle_local_position`; the VM baseline uses `/fmu/out/vehicle_local_position_v1`. Both use `/fmu/out/vehicle_status_v1` in the current project.
+Physical DDS transport is GPIO `/dev/ttyAMA0` to TELEM2 at 2,000,000 baud. SITL uses UDP, normally port 8888. Hardware local-position telemetry is `/fmu/out/vehicle_local_position`; the VM baseline uses `/fmu/out/vehicle_local_position_v1`. Both use `/fmu/out/vehicle_status_v1` in the current project. Battery telemetry is `/fmu/out/battery_status` on hardware and `/fmu/out/battery_status_v1` on the pinned VM baseline; the adapter and runner select this by backend.
 
 ## Lifecycle and limits
 
-The runner verifies loaded parameters, telemetry, recording, and the planned path before requesting Offboard and arming. Takeoff uses a position setpoint relative to the starting estimate, not `NAV_TAKEOFF`. After settling, the controller captures a PD hold. Subsequent segments start at planned endpoints and keep the captured yaw. Landing is requested through PX4.
+The runner verifies loaded parameters, telemetry, recording, and the planned path before requesting Offboard and arming. Takeoff uses a position setpoint relative to the starting estimate, not `NAV_TAKEOFF`. After settling, the controller captures an initial hold reference. Subsequent segments start at planned endpoints and keep the captured yaw. Landing is requested through PX4.
 
-`/uam/controller/hold` and `/uam/controller/stop` use `std_srvs/srv/Trigger`. `/uam/controller/start_segment` uses `StartSegment`: ID, type, frame epoch, absolute endpoint, and duration. Reference messages report ID and completion; the runner checks measured settling separately. `/uam/adapter/lease`, `prepare`, `offboard`, `arm`, `acceleration`, and `land` use Trigger services.
+`/uam/controller/hold` and `/uam/controller/stop` use `std_srvs/srv/Trigger`. `/uam/controller/start_segment` uses `StartSegment`: ID, type, frame epoch, absolute endpoint, and duration. Reference messages report ID and completion; the runner checks measured settling separately. `/uam/adapter/lease`, `prepare`, `offboard`, `arm`, `track`, `acceleration`, and `land` use Trigger services.
 
-The controller limits horizontal acceleration magnitude and vertical acceleration separately. The command adapter checks freshness, frame consistency, measured bounds/speed, and supervisor lease. It relinquishes on pilot mode takeover. Hardware output requires both the commissioning setting and explicit launch enabling. These checks do not replace aircraft-specific tuning, RC takeover, or preflight checks.
+External PD limits horizontal acceleration magnitude and vertical acceleration separately. PX4 mode validates position, velocity and acceleration as a complete reference without clipping them independently. `/uam/adapter/track` accepts only PX4-mode references; `/uam/adapter/acceleration` accepts only external PD commands. References and diagnostics identify their tracking mode. The mode parameter is read-only until restart. The command adapter checks freshness, frame consistency, measured bounds/speed, and supervisor lease. It relinquishes on pilot mode takeover. Hardware output requires both the commissioning setting and explicit launch enabling. These checks do not replace aircraft-specific tuning, RC takeover, or preflight checks.
 
 `build/`, `install/`, and `log/` contain generated local products. `bags/` contains recorded evidence, including old-schema runs that must retain their original configuration. Neither is a source of current experiment instructions. See [EXPERIMENT_RUNNER.md](EXPERIMENT_RUNNER.md) for the configuration format and extension points.
+
+Hardware output also requires fresh healthy battery telemetry for the configured primary battery. The runner records initial battery readings and monitors health during takeoff and tracking; the adapter checks independently. Battery failure requests landing without overriding an existing pilot/PX4 mode change. A warning-only PX4 battery setting is not a substitute for reviewing the aircraft failsafe configuration.
+
+## Experiment coordinates
+
+Current profiles explicitly set `trajectory_frame: lab_frd`. Displacements and workspace bounds in these YAML files use the lab's X/right-handed Y/Z-down axes. A positive X displacement follows the lab +X marking; positive Z moves downward. The Z and XYZ example flights use negative Z displacement to climb. `takeoff_height_m` remains a positive upward distance, independent of this coordinate choice.
+
+The launch file and runner share one conversion helper. Internally, project ENU coordinates are `[lab_y, lab_x, -lab_z]`; `/uam/state`, `/uam/reference`, node parameters, and the existing tracking CSV/plots remain in that internal frame. The manifest records the input frame and includes `lab_start`/`lab_endpoint` beside every internal segment endpoint. Original YAML is saved with the run. `project_enu` remains available explicitly for older-style experiments; missing frame declarations are rejected.
+
+Restart the launch after this update; no in-flight frame changes are supported. With output disabled, verify that a lab +X reference increases internal `/uam/reference.position.y`, lab +Y increases internal X, and upward motion increases internal Z. The physical workspace limits have not changed, although their YAML ordering and Z signs have. Direct segment-service requests still use project ENU.

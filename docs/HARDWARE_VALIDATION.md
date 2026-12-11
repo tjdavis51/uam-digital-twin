@@ -93,7 +93,7 @@ On the Mac, `ipconfig getifaddr en0` usually gives the Wi-Fi address; verify the
 | Y | `bridge_frd_y` | `px4_ned_y` |
 | Z | `bridge_frd_z` | `px4_ned_z` |
 
-These are down-positive plots. They compare aiding input and estimator output, not desired PD position or independent ground truth. The runner's bag and CSV contain desired/actual control trajectories.
+These are down-positive plots. They compare aiding input and estimator output, not desired reference position or independent ground truth. The runner's bag and CSV contain desired/actual control trajectories.
 
 Check `bridge_fresh`, `px4_stream_fresh`, `px4_flags_stream_fresh`, and `bridge_status_stream_fresh`. With the configured fusion active, `px4_cs_ev_pos`, `px4_cs_ev_hgt`, and `px4_cs_ev_yaw` should be 1; `px4_cs_ev_yaw_fault` should be 0. External velocity fusion is not expected because the bridge supplies pose only. `bridge_bench_ready` is not a readiness flag in RC-flight mode.
 
@@ -126,10 +126,10 @@ Set the aircraft down and let the estimate settle. Capture a reference:
 ```bash
 ros2 service call /uam/controller/hold std_srvs/srv/Trigger '{}'
 ros2 topic echo /uam/reference uam_interfaces/msg/TrajectoryReference --once
-ros2 topic echo /uam/command/limited uam_interfaces/msg/AccelerationYawCommand --once
+ros2 topic echo /uam/controller/diagnostics uam_interfaces/msg/ControllerDiagnostics --once
 ```
 
-The stationary command should be near zero. After at least two seconds, test the new segment service. From the reference output, copy its exact `frame_epoch` and position. Replace the placeholders below; they are not literal shell commands:
+For a hold in PX4 mode, reference velocity and acceleration should be zero, diagnostics should say `tracking_mode: px4_tracking`, and learned correction should be zero. The position remains the captured hold target. After at least two seconds, test the new segment service. From the reference output, copy its exact `frame_epoch` and position. Replace the placeholders below; they are not literal shell commands:
 
 ```bash
 ros2 service call /uam/controller/start_segment uam_interfaces/srv/StartSegment \
@@ -139,7 +139,7 @@ ros2 topic echo /uam/reference uam_interfaces/msg/TrajectoryReference --once
 
 Confirm the ID changes to `bench_hold_1`. After two seconds, `segment_complete` becomes true and references continue at the same endpoint. A second request while that segment is running should be rejected without interrupting it.
 
-For a small XYZ calculation check, use a new ID and `trajectory_type: "smooth_move"`, duration 6.0, and an endpoint 0.02 m above each of the captured X/Y/Z values. Keep the aircraft stationary and **output disabled**. Watch the reference change smoothly and then hold the endpoint. The acceleration request will be nonzero because the aircraft is not following it. This is a software/coordinate check, not flight validation. Finish with:
+For a small XYZ calculation check, use a new ID and `trajectory_type: "smooth_move"`, duration 6.0, and an endpoint 0.02 m above each of the captured X/Y/Z values. Keep the aircraft stationary and **output disabled**. Watch the reference change smoothly and then hold the endpoint. In PX4 mode the reference acceleration follows the planned polynomial; external PD would additionally respond to the stationary aircraft's tracking error. Neither mode forwards flight commands with output disabled. This is a software/coordinate check, not flight validation. Finish with:
 
 ```bash
 ros2 service call /uam/controller/stop std_srvs/srv/Trigger '{}'
@@ -155,13 +155,13 @@ Export QGC parameters and retain the PX4 ULog. Verify the current battery/payloa
 
 Only after these checks and pilot review, set `commissioning_complete: true` in the specific profile being tested. The flag records the review; it does not perform it. New profiles all start false. Do not weaken arming, validity, tracking, or bounds checks to force a run.
 
-## Flight progression — tomorrow, after the bench checks
+## Flight progression — after VM and bench validation
 
 Use this order, inspecting each recording before advancing:
 
 | Profile | Motion after takeoff |
 |---|---|
-| `01_hold.yaml` | 3-second PD hold |
+| `01_hold.yaml` | 3-second trajectory hold |
 | `02_move_x.yaml` | +0.2 m X, hold, return |
 | `03_move_y.yaml` | +0.2 m Y, hold, return |
 | `04_move_z.yaml` | +0.1 m Z, hold, return |
@@ -184,7 +184,7 @@ python3 scripts/run_experiment.py --config experiments/hardware/01_hold.yaml --c
 python3 scripts/run_experiment.py --config experiments/hardware/01_hold.yaml --execute-hardware
 ```
 
-**The second command initiates arming and flight.** Keep the pilot ready and all aiding processes running. Expect takeoff, PD segment events, landing, and `landed_and_disarmed`. `segment_reference_complete` means the reference ended; `segment_settled` means measured settling passed. A landing request alone is not proof of landing.
+**The second command initiates arming and flight.** Keep the pilot ready and all aiding processes running. Expect takeoff, trajectory segment events, landing, and `landed_and_disarmed`. `segment_reference_complete` means the reference ended; `segment_settled` means measured settling passed. A landing request alone is not proof of landing.
 
 Repeat with the next reviewed filename only after touchdown, confirmed disarming, and inspection of the prior result. Segment-only changes do not require rebuilding or restarting nodes. Changes to gains, limits, commissioning, or other node parameters require restarting terminal 5. Using the exact reviewed profile in both commands is the clearest practice.
 
@@ -202,3 +202,23 @@ rsync -av riselab@<PI_IP>:bags/hardware/ ~/Lab/UAM_Digital_Twin/bags/hardware/
 ```
 
 After landing and disarming, stop terminal 5, then 3, 4, 2, and 1. Shut down the Pi with `sudo shutdown -h now` before removing power.
+
+For the new tracking mode, verify `/controller` and `/command_adapter` both report `tracking_mode = px4_tracking`. A disarmed hold should produce references and diagnostics with that mode, zero learned correction, and no `/uam/command/limited` data. Hardware battery telemetry must be fresh, connected, warning-free and above the configured minimum before flight. Updated messages require a full project rebuild and node restart.
+
+## November 12 Pi bench validation
+
+The PX4-tracking implementation was synced to `~/dev/UAM_Digital_Twin` and all four packages built against the pinned PX4 1.16 messages. The six numerical tests, 11 runner tests, native runtime contract, four ROS runtime tests, nine synthetic hardware-adapter tests, and mocap regression tests passed. Synthetic ROS tests used isolated localhost domains, separate from the aircraft.
+
+The real GPIO serial link decoded vehicle status, battery status, and time synchronization. With flight output disabled, both controller and adapter reported `px4_tracking`; a six-second observation saw zero vehicle commands, trajectory setpoints, or Offboard heartbeats, and all received statuses were disarmed. Attitude and time sync were valid. Position and velocity were invalid without mocap, and the battery reported disconnected under USB-only power. These are bench results, not flight clearance.
+
+The next step is the studio procedure above: restore mocap, verify frame alignment and valid state, check battery readiness on flight power, exercise references with output disabled, and review commissioning before a hold flight. The new profiles remain uncommissioned.
+
+Build/test logs are in `bags/pi-validation-20261112` on the Mac and Pi. The previous Pi source was backed up to `~/backups/uam-before-px4-tracking-20261112.tgz`. Optional saved-flight plotting is available through `~/venvs/uam-analysis/bin/python analysis/plot_run.py <run-directory>`; matplotlib was installed in this separate environment and its regression test passed.
+
+## Experiment coordinates
+
+Current profiles explicitly set `trajectory_frame: lab_frd`. Displacements and workspace bounds in these YAML files use the lab's X/right-handed Y/Z-down axes. A positive X displacement follows the lab +X marking; positive Z moves downward. The Z and XYZ example flights use negative Z displacement to climb. `takeoff_height_m` remains a positive upward distance, independent of this coordinate choice.
+
+The launch file and runner share one conversion helper. Internally, project ENU coordinates are `[lab_y, lab_x, -lab_z]`; `/uam/state`, `/uam/reference`, node parameters, and the existing tracking CSV/plots remain in that internal frame. The manifest records the input frame and includes `lab_start`/`lab_endpoint` beside every internal segment endpoint. Original YAML is saved with the run. `project_enu` remains available explicitly for older-style experiments; missing frame declarations are rejected.
+
+Restart the launch after this update; no in-flight frame changes are supported. With output disabled, verify that a lab +X reference increases internal `/uam/reference.position.y`, lab +Y increases internal X, and upward motion increases internal Z. The physical workspace limits have not changed, although their YAML ordering and Z signs have. Direct segment-service requests still use project ENU.

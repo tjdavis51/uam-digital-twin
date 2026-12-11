@@ -89,7 +89,7 @@ python3 scripts/run_experiment.py \
   --execute-sitl
 ```
 
-This initiates the simulated flight. Expect a rise of approximately 1 m relative to the starting position, two seconds of settled PX4 position hover, three seconds of PD hold, then landing and disarming. Watch for:
+This initiates the simulated flight. Expect a rise of approximately 1 m relative to the starting position, two seconds of settled PX4 position hover, a three-second trajectory hold plus segment settling intervals, then landing and disarming. Watch for:
 
 ```text
 plan_validated
@@ -102,7 +102,7 @@ landing_requested
 landed_and_disarmed
 ```
 
-Service-response messages appear between these events. The runner prints the saved run directory when it finishes. Do not continue to the moving test if this run aborts or the transition into PD visibly behaves poorly; save the error and run directory first.
+Service-response messages appear between these events. The runner prints the saved run directory when it finishes. Do not continue to the moving test if this run aborts or the trajectory tracking visibly behaves poorly; save the error and run directory first.
 
 ## Switch to XYZ sequence validation
 
@@ -146,3 +146,40 @@ rsync -av tj-davis@192.168.64.3:bags/sitl/ ~/Lab/UAM_Digital_Twin/bags/vm-valida
 ```
 
 The `bags` folder is ignored by Git. Supply the two run directory names and any fault messages when reviewing results before moving to disarmed Pi validation.
+
+## Tracking-mode regression checks before simulated flight
+
+Rebuild all project packages because the project reference and diagnostic messages changed. Keep PX4/agent stopped for these synthetic tests; they do not use a plant:
+
+```bash
+ROS_DOMAIN_ID=91 ROS_LOCALHOST_ONLY=1 python3 tests/test_ros_runtime.py
+ROS_DOMAIN_ID=94 ROS_LOCALHOST_ONLY=1 python3 tests/test_hardware_adapter.py
+```
+
+These exercise both feedback modes, nonzero reference derivatives, frame conversion, mode mismatch, stale references, invalid bounds, frame resets, battery loss/warnings and pilot takeover. Then use the normal simulator workflow above, first `01_hold.yaml`, then `02_move_x.yaml`. Confirm adapter phase `tracking`, finite PX4 position/velocity/acceleration setpoints and `OffboardControlMode.position=true`. There should be no external PD command samples in this mode. Inspect desired versus actual position and the final run outcome before advancing. Local Mac checks do not replace these ROS executable tests.
+
+## November 12 PX4 tracking validation
+
+All four packages built successfully. The six numerical tests, runner/helper checks, four ROS runtime tests, and nine synthetic hardware-adapter tests passed. The latter exercise software with synthetic telemetry; they do not validate the physical aircraft.
+
+Headless X500 flights used the existing PX4 settings, with isolated ROS domain 96 and DDS port 8896. All three completed landing and disarming:
+
+| Experiment | Run ID | RMS tracking error X / Y / Z |
+| --- | --- | --- |
+| hold | `20261112_200254_93158141` | 1.06 / 0.98 / 0.74 cm |
+| X out-and-back | `20261112_200341_7a7f4105` | 1.53 / 1.19 / 0.69 cm |
+| XYZ out-and-back | `20261112_200709_b1e09694` | 1.26 / 1.59 / 1.98 cm |
+
+These are quick latest-sample CSV tracking metrics, not publication-grade synchronized analysis. Recorded tracking intervals had finite position, velocity, and acceleration setpoints, position-mode heartbeats, and zero external-PD command messages. Battery telemetry was recorded.
+
+The initial XYZ attempt, `20261112_200504_e7f4bf59`, was rejected before arming because PX4 reported an unhealthy simulated battery after the earlier runs. Restarting the simulator restored the simulated battery and the retry passed. Keep readiness checks enabled; restart a depleted simulation rather than bypassing them.
+
+Recordings are saved under `~/bags/px4-tracking-validation` in the VM and `bags/px4-tracking-validation` in the Mac repository. The VM battery topic selection and a synthetic-test callback backlog were corrected during validation. Hardware sync, its PX4 1.16 build, disarmed checks, and flight validation are the next stage.
+
+## Experiment coordinates
+
+Current profiles explicitly set `trajectory_frame: lab_frd`. Displacements and workspace bounds in these YAML files use the lab's X/right-handed Y/Z-down axes. A positive X displacement follows the lab +X marking; positive Z moves downward. The Z and XYZ example flights use negative Z displacement to climb. `takeoff_height_m` remains a positive upward distance, independent of this coordinate choice.
+
+The launch file and runner share one conversion helper. Internally, project ENU coordinates are `[lab_y, lab_x, -lab_z]`; `/uam/state`, `/uam/reference`, node parameters, and the existing tracking CSV/plots remain in that internal frame. The manifest records the input frame and includes `lab_start`/`lab_endpoint` beside every internal segment endpoint. Original YAML is saved with the run. `project_enu` remains available explicitly for older-style experiments; missing frame declarations are rejected.
+
+Restart the launch after this update; no in-flight frame changes are supported. With output disabled, verify that a lab +X reference increases internal `/uam/reference.position.y`, lab +Y increases internal X, and upward motion increases internal Z. The physical workspace limits have not changed, although their YAML ordering and Z signs have. Direct segment-service requests still use project ENU.

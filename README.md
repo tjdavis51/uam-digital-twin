@@ -1,6 +1,6 @@
 # UAM Digital Twin
 
-A C++ PD controller and trajectory library connected to PX4 through ROS 2. The physical UAM and temporary PX4/Gazebo X500 fixture use the same controller and experiment runner. Simcenter integration remains future work.
+A C++ trajectory library connected to PX4 through ROS 2. The default `px4_tracking` mode lets PX4 track position, velocity, and acceleration feedforward; `external_pd` retains our PD baseline. The physical UAM and temporary PX4/Gazebo X500 fixture share the trajectory generator and experiment runner. Simcenter integration remains future work.
 
 The physical hold has flown successfully. The new sequence interface has passed VM tests; its physical validation is the next step.
 
@@ -9,6 +9,7 @@ The physical hold has flown successfully. The new sequence interface has passed 
 - [Hardware setup, disarmed checks, and flight progression](docs/HARDWARE_VALIDATION.md)
 - [Adding experiments and testing changes](docs/EXPERIMENT_RUNNER.md)
 - [Versions, conventions, and interfaces](docs/SYSTEM.md)
+- [Arm-control skeleton and mock testing](src/uam_arm/README.md)
 
 Choose a numbered profile under `experiments/sitl` or `experiments/hardware`. Matching filenames describe matching trajectory segments; vehicle limits and takeoff heights remain backend-specific. Start with `01_hold.yaml`, then progress through the axis and diagonal cases.
 
