@@ -1,6 +1,12 @@
 """Launch the shared controller stack for SITL or hardware, with output disabled by default."""
 from pathlib import Path
 
+import sys
+
+# this helper is installed alongside the launch file
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from experiment_frames import normalize_experiment
+
 import yaml
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
@@ -28,7 +34,7 @@ def make_nodes(context):
     # catch a wrong profile before starting any nodes
     # node-specific settings override the shared wildcard values below
     with config_path.open() as stream:
-        config = yaml.safe_load(stream)
+        config = normalize_experiment(yaml.safe_load(stream))
     try:
         configured_backend = config['command_adapter']['ros__parameters']['backend']
     except (KeyError, TypeError) as error:
@@ -36,6 +42,14 @@ def make_nodes(context):
     if configured_backend != backend:
         raise ValueError(
             f'backend={backend} does not match configuration backend={configured_backend}: {config_path}')
+
+    # select the feedback owner once for both nodes, never independently
+    tracking_mode = config.get('tracking_mode')
+    if tracking_mode not in ('px4_tracking', 'external_pd'):
+        raise ValueError('tracking_mode must be px4_tracking or external_pd')
+    for name in ['/**', 'controller', 'command_adapter']:
+        if 'tracking_mode' in config[name]['ros__parameters']:
+            raise ValueError('tracking_mode belongs at the top level of the experiment')
 
     # the two PX4 versions expose different local-position topic names
     # only the hardware adapter executable permits the hardware commissioning profile
@@ -51,6 +65,8 @@ def make_nodes(context):
     def parameters(name):
         values = dict(common)
         values.update(config[name]['ros__parameters'])
+        if name in ('controller', 'command_adapter'):
+            values['tracking_mode'] = tracking_mode
         if name == 'controller':
             for key in ['axis', 'displacement_m', 'duration_s']:
                 values.pop(key, None)

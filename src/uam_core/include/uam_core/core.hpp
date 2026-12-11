@@ -193,4 +193,23 @@ class SmoothTranslationTrajectory : public Trajectory {
   SmoothTranslationConfig config_;
 };
 
+// join two rest-to-rest translations without holding at the turnaround
+class ApproachRetreatTrajectory : public Trajectory {
+ public:
+  ApproachRetreatTrajectory(const Vec3& start, const Vec3& turnaround,
+                            double approach_duration_s, double retreat_duration_s, double yaw);
+
+  double duration_s() const override;
+  bool request_early_retreat(double elapsed_s, double horizontal_limit, double vertical_limit);
+  double brake_duration_s() const { return brake_duration_s_; }
+
+ private:
+  Result<TrajectorySample> sample_impl(double elapsed_s) const override;
+
+  SmoothTranslationTrajectory approach_;
+  SmoothTranslationTrajectory retreat_;
+  std::optional<double> brake_start_s_;
+  double brake_duration_s_{0.0};
+};
+
 }  // end namespace uam_core

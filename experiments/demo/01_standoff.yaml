@@ -1,0 +1,84 @@
+trajectory_frame: lab_frd
+tracking_mode: px4_tracking
+
+# fixture-in-place pass: trigger 90 mm short of the surveyed face
+contact_probe:
+  active_retreat: true
+  token_offset_body_frd_m: [0.4756, 0.0096, 0.0681]
+  target_center_lab_m: [2.0871, 0.0258, -0.6818]
+  width_m: 0.3048
+  height_m: 0.3048
+  max_pose_age_s: 0.10
+  trigger_gap_m: 0.09
+
+# expect a clean miss; record the physical gap before reducing the trigger distance
+# motion and bounds use lab X/Y/Z (Z down); every move starts and ends at rest
+# confirm fixture clearance and complete physical preflight before each run
+/**:
+  ros__parameters:
+    use_sim_time: false
+    state_timeout_s: 0.25
+    command_timeout_s: 0.15
+    minimum_position_m: [0.584, -0.299, -1.20]
+    maximum_position_m: [1.742, 0.301, 0.05]
+    maximum_speed_m_s: 0.75
+    horizontal_acceleration_m_s2: 1.0
+    vertical_acceleration_m_s2: 1.0
+state_adapter:
+  ros__parameters:
+    health_timeout_s: 2.0
+    maximum_stream_skew_s: 0.1
+controller:
+  ros__parameters:
+    kp:
+    - 1.0
+    - 1.0
+    - 1.0
+    kv:
+    - 1.5
+    - 1.5
+    - 1.5
+command_adapter:
+  ros__parameters:
+    backend: hardware
+    commissioning_complete: true
+    target_system: 1
+    takeoff_height_m: 0.5
+    lease_timeout_s: 1.0
+    battery_timeout_s: 2.0
+    # Set false to bypass the experiment's charge warnings and minimum charge threshold.
+    master_low_battery_abort: true
+    minimum_battery_remaining: 0.15
+    abort_on_low_battery_warning: false
+    abort_on_battery_charge_warning: false
+    battery_id: 1
+    maximum_yaw_rate_rad_s: 0.5
+experiment_runner:
+  ros__parameters:
+    sequence_anchor: ground_start
+    anchor_alignment_duration_s: 4.0
+    settling_timeout_s: 30.0
+    maximum_tracking_error_m: 0.25
+
+# offsets begin at the ground-anchored planned takeoff endpoint
+# the arm stays in its fixed demo pose throughout the approach and retreat
+segments:
+  # takeoff and ground alignment already finish with settling checks
+  - type: smooth_move
+    displacement_m: [0.0, 0.0, -0.09624]
+    duration_s: 4.0
+  # Stop at standoff and let the runner verify settling before the hover
+  - type: smooth_move
+    displacement_m: [0.50, 0.0, 0.0]
+    duration_s: 10.0
+  - type: hold
+    duration_s: 2.0
+  # Reverse at the virtual target without settling or holding there
+  - type: approach_retreat
+    turnaround_offset_m: [0.15, 0.0, 0.0]
+    approach_duration_s: 7.0
+    retreat_duration_s: 7.0
+  - type: smooth_move
+    displacement_m: [-0.50, 0.0, 0.0]
+    duration_s: 10.0
+# PX4 landing follows the return movement and its settling check

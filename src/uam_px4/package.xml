@@ -11,6 +11,7 @@
 
   <!-- these packages supply the C++ headers, libraries, and message types -->
   <depend>rclcpp</depend>
+  <depend>rcl_interfaces</depend>
   <depend>px4_msgs</depend>
   <depend>uam_interfaces</depend>
   <depend>std_srvs</depend>

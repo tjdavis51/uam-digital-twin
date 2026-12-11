@@ -4,7 +4,10 @@ string segment_id
 string trajectory_type
 uint32 frame_epoch
 geometry_msgs/Point endpoint
+# duration_s times the first leg for approach_retreat; endpoint is the return point
 float64 duration_s
+geometry_msgs/Point turnaround
+float64 retreat_duration_s
 ---
 bool success
 string message

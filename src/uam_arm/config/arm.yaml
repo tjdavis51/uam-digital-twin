@@ -1,0 +1,15 @@
+arm:
+  ros__parameters:
+    backend: mock
+    # these limits and starting positions are examples for the mock only
+    minimum_positions_rad: [-0.5, -0.5, -0.5]
+    maximum_positions_rad: [0.5, 0.5, 0.5]
+    initial_positions_rad: [0.0, 0.0, 0.0]
+    maximum_speed_rad_s: 0.2
+    position_tolerance_rad: 0.02
+    settling_time_s: 0.3
+    update_rate_hz: 20.0
+    # reference-script values, confirm joint order and USB identity in the lab
+    servo_ids: [7, 16, 19]
+    baud_rate: 1000000
+    device: ''

@@ -173,6 +173,56 @@ void translation() {
   SmoothTranslationTrajectory stationary({{1, 2, 3}, {1, 2, 3}, 2, 0});
   auto still = value(stationary.sample(1));
   near(still.position, {1, 2, 3}); near(still.velocity, {}); near(still.acceleration, {});
+
+  ApproachRetreatTrajectory round_trip({1, 2, 3}, {2, 2, 3}, 2, 3, .3);
+  near(round_trip.duration_s(), 5);
+  auto turnaround = value(round_trip.sample(2));
+  near(turnaround.position, {2, 2, 3}); near(turnaround.velocity, {}); near(turnaround.acceleration, {});
+  require(value(round_trip.sample(1.99)).velocity[0] > 0, "approach reaches the join");
+  require(value(round_trip.sample(2.01)).velocity[0] < 0, "retreat starts without a hold");
+  auto returned = value(round_trip.sample(5));
+  near(returned.position, {1, 2, 3}); near(returned.velocity, {}); near(returned.acceleration, {});
+
+  // An accepted trigger preserves the reference at the join, then brakes before
+  // the nominal turnaround. A late or infeasible trigger keeps the schedule.
+  ApproachRetreatTrajectory triggered({0, 0, 0}, {.15, 0, 0}, 7, 7, .3);
+  require(!triggered.request_early_retreat(6.98, 1, 1), "too little time keeps the nominal turnaround");
+  require(!triggered.request_early_retreat(7, 1, 1), "already retreating keeps the nominal turnaround");
+  require(!triggered.request_early_retreat(4, .01, 1), "acceleration limit rejects the splice");
+  near(triggered.duration_s(), 14);
+  auto before = value(triggered.sample(4));
+  require(triggered.request_early_retreat(4, 1, 1), "early trigger accepted");
+  require(!triggered.request_early_retreat(4.1, 1, 1), "repeat trigger ignored");
+  auto join = value(triggered.sample(4));
+  near(join.position, before.position); near(join.velocity, before.velocity);
+  near(join.acceleration, before.acceleration);
+  auto stopped = value(triggered.sample(4.4));
+  require(stopped.position[0] > before.position[0] && stopped.position[0] < .15,
+          "braking stays within the approach path");
+  near(stopped.velocity, {}); near(stopped.acceleration, {});
+  require(value(triggered.sample(4.5)).velocity[0] < 0, "retreat follows braking");
+  near(triggered.duration_s(), 11.4);
+  near(value(triggered.sample(11.4)).position, {});
+
+  // Replay the timing of the recent crossing that missed the 0.4 s window.
+  ApproachRetreatTrajectory late({0, 0, 0}, {.15, .03, .01}, 7, 7, .3);
+  const auto late_join = value(late.sample(6.66));
+  require(late.request_early_retreat(6.66, 1, 1), "late crossing can use a shorter brake");
+  near(late.brake_duration_s(), .34);
+  const auto late_start = value(late.sample(6.66));
+  near(late_start.position, late_join.position);
+  near(late_start.velocity, late_join.velocity);
+  near(late_start.acceleration, late_join.acceleration);
+  for (double t = 6.66; t < 7; t += .001) {
+    const auto sample = value(late.sample(t));
+    require(sample.position[0] <= .15 && sample.velocity[0] >= 0 &&
+            std::hypot(sample.acceleration[0], sample.acceleration[1]) < 1 &&
+            std::abs(sample.acceleration[2]) < 1, "short brake stays within path and acceleration limits");
+  }
+  const auto late_stop = value(late.sample(7));
+  require(late_stop.position[0] < .15, "short brake stops short of the scheduled turnaround");
+  near(late_stop.velocity, {}); near(late_stop.acceleration, {});
+  require(value(late.sample(7.1)).velocity[0] < 0, "short brake continues into retreat");
 }
 
 int main(int argc, char** argv) {

@@ -1,0 +1,7 @@
+# bind the one-shot request to a live segment and its mocap deadline
+string segment_id
+uint32 frame_epoch
+int64 valid_until_ns
+---
+bool success
+string message

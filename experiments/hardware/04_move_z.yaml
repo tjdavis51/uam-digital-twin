@@ -1,19 +1,16 @@
+trajectory_frame: lab_frd
+tracking_mode: px4_tracking
+
 # hardware profile, 04_move_z
-# motion is world-frame ENU; every move starts and ends at rest
+# motion and bounds use lab X/Y/Z (Z down); every move starts and ends at rest
 # new validation series: review the configuration and complete checks before enabling flight
 /**:
   ros__parameters:
     use_sim_time: false
     state_timeout_s: 0.25
     command_timeout_s: 0.15
-    minimum_position_m:
-    - -5.0
-    - -5.0
-    - -0.5
-    maximum_position_m:
-    - 5.0
-    - 5.0
-    - 5.0
+    minimum_position_m: [0.392204, -0.541891, -1.0]
+    maximum_position_m: [1.392204, 0.458109, 0.1]
     maximum_speed_m_s: 0.75
     horizontal_acceleration_m_s2: 1.0
     vertical_acceleration_m_s2: 1.0
@@ -38,6 +35,9 @@ command_adapter:
     target_system: 1
     takeoff_height_m: 0.5
     lease_timeout_s: 1.0
+    battery_timeout_s: 2.0
+    minimum_battery_remaining: 0.25
+    battery_id: 1
     maximum_yaw_rate_rad_s: 0.5
 experiment_runner:
   ros__parameters:
@@ -49,12 +49,12 @@ segments:
   - type: hold
     duration_s: 3.0
   - type: smooth_move
-    displacement_m: [0.0, 0.0, 0.1]
+    displacement_m: [0.0, 0.0, -0.1]
     duration_s: 6.0
   - type: hold
     duration_s: 2.0
   - type: smooth_move
-    displacement_m: [-0.0, -0.0, -0.1]
+    displacement_m: [0.0, 0.0, 0.1]
     duration_s: 6.0
   - type: hold
     duration_s: 3.0

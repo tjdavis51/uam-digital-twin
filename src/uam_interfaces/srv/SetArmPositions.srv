@@ -1,0 +1,8 @@
+# joint order follows the arm configuration, angles are calibrated joint radians
+# use a unique id for each attempt so status cannot be confused with an older move
+string command_id
+float64[3] positions_rad
+float64 timeout_s
+---
+bool accepted
+string message

@@ -1,6 +1,9 @@
 // this is the only project node allowed to publish PX4 inputs
 // services request phase changes; telemetry confirms what PX4 actually did
 #include "uam_px4/frame_conversions.hpp"
+#include "uam_px4/command_checks.hpp"
+#include <px4_msgs/msg/battery_status.hpp>
+#include <uam_interfaces/msg/trajectory_reference.hpp>
 #include <chrono>
 #include <cmath>
 #include <limits>
@@ -12,6 +15,7 @@
 #include <px4_msgs/msg/vehicle_land_detected.hpp>
 #include <px4_msgs/msg/vehicle_status.hpp>
 #include <rclcpp/rclcpp.hpp>
+#include <rcl_interfaces/msg/parameter_descriptor.hpp>
 #include <std_msgs/msg/string.hpp>
 #include <std_srvs/srv/trigger.hpp>
 #include <uam_core/runtime.hpp>
@@ -24,6 +28,8 @@ namespace uam_px4 {
 // this node is the final gate between normalized commands and PX4 inputs
 class CommandAdapterNode : public rclcpp::Node {
   using State = uam_interfaces::msg::EstimatedState;
+  using Reference = uam_interfaces::msg::TrajectoryReference;
+  using Battery = px4_msgs::msg::BatteryStatus;
   using Acceleration = uam_interfaces::msg::AccelerationYawCommand;
   using Status = px4_msgs::msg::VehicleStatus;
   using Land = px4_msgs::msg::VehicleLandDetected;
@@ -33,8 +39,9 @@ class CommandAdapterNode : public rclcpp::Node {
   using Clock = std::chrono::steady_clock;
 
   // a phase describes which actions and setpoints are currently allowed
-  // idle means no flight stream, position is used for takeoff, acceleration uses our PD
-  enum class Phase { idle, position, acceleration, landing, fault };
+  // position is the takeoff target, tracking follows references with PX4 feedback
+  // acceleration uses external PD, and idle never streams flight setpoints
+  enum class Phase { idle, position, acceleration, tracking, landing, fault };
 
 public:
   CommandAdapterNode() : Node("command_adapter") {
@@ -52,6 +59,28 @@ public:
     if (enabled_ && backend_ != "sitl")
       throw std::invalid_argument("Flight enabled only for reviewed SITL profile");
 #endif
+
+    // mode is immutable for the lifetime of this process
+    // the runner verifies it agrees with the trajectory producer before takeoff
+    rcl_interfaces::msg::ParameterDescriptor mode_description;
+    mode_description.read_only = true;
+    tracking_mode_ = declare_parameter<std::string>(
+        "tracking_mode", "external_pd", mode_description);
+    if (tracking_mode_ != "external_pd" && tracking_mode_ != "px4_tracking")
+      throw std::invalid_argument("Unknown tracking_mode");
+    battery_timeout_ = positive("battery_timeout_s", 2.0);
+    minimum_battery_ = positive("minimum_battery_remaining", 0.25);
+    master_low_battery_abort_ = declare_parameter<bool>(
+        "master_low_battery_abort", true, mode_description);
+    // charge warnings can be advisory while the numerical threshold and battery faults remain
+    abort_on_battery_charge_warning_ = declare_parameter<bool>(
+        "abort_on_battery_charge_warning", true, mode_description);
+    abort_on_low_battery_warning_ = declare_parameter<bool>(
+        "abort_on_low_battery_warning", true, mode_description);
+    const int battery_id = declare_parameter("battery_id", 1);
+    if (minimum_battery_ > 1.0 || battery_id < 1 || battery_id > 255)
+      throw std::invalid_argument("Invalid battery threshold or id");
+    battery_id_ = static_cast<uint8_t>(battery_id);
 
     // load the same motion limits used by the controller, then check them again here
     // a command being published does not by itself make it safe to forward
@@ -88,12 +117,36 @@ public:
     // keep the most recent limited command and its receipt time
     acceleration_sub_ = create_subscription<Acceleration>(
         "/uam/command/limited", 10, [this](Acceleration::ConstSharedPtr c) {
+          if (tracking_mode_ != "external_pd")
+            return;
           // repeated commands never renew the receive watchdog
           if (acceleration_ && c->sequence_id == acceleration_->sequence_id &&
               c->header.stamp == acceleration_->header.stamp)
             return;
           acceleration_ = c;
           command_received_ = Clock::now();
+        });
+
+    // a separate reference input keeps PD requests out of PX4 tracking mode
+    reference_sub_ = create_subscription<Reference>(
+        "/uam/reference", 10, [this](Reference::ConstSharedPtr reference) {
+          if (tracking_mode_ != "px4_tracking")
+            return;
+          if (reference_ && reference->sequence_id == reference_->sequence_id &&
+              reference->header.stamp == reference_->header.stamp)
+            return;
+          reference_ = reference;
+          reference_received_ = Clock::now();
+        });
+
+    // hardware requires fresh information from the configured primary battery
+    // SITL keeps the same parameters but does not pretend its battery is a real pack
+    battery_sub_ = create_subscription<Battery>(
+        backend_ == "hardware" ? "/fmu/out/battery_status" : "/fmu/out/battery_status_v1", qos, [this](Battery::ConstSharedPtr battery) {
+          if (battery->id != battery_id_)
+            return;
+          battery_ = battery;
+          battery_received_ = Clock::now();
         });
 
     // px4 status confirms arming and mode changes, landing state confirms touchdown
@@ -131,7 +184,7 @@ public:
     // create one Trigger service per action using the same request handler
     // capture action by value so each callback remembers its own service name
     for (const auto &action :
-         {"prepare", "offboard", "arm", "acceleration", "land", "lease"}) {
+         {"prepare", "offboard", "arm", "acceleration", "track", "land", "lease"}) {
       services_.push_back(create_service<Trigger>(
           std::string("/uam/adapter/") + action,
           [this, action](const std::shared_ptr<Trigger::Request>,
@@ -216,6 +269,38 @@ private:
            std::isfinite(c.yaw_rate) && std::abs(c.yaw_rate) <= yaw_rate_limit_;
   }
 
+  bool reference_ok() {
+    if (!reference_ || !state_ || age(reference_received_) > command_timeout_)
+      return false;
+    const auto &r = *reference_;
+    return r.tracking_mode == "px4_tracking" && r.header.frame_id == "odom" &&
+           r.frame_epoch == epoch_ && !r.segment_id.empty() &&
+           uam_core::command_is_current(
+               now().seconds(), rclcpp::Time(r.header.stamp).seconds(),
+               rclcpp::Time(r.valid_until).seconds(), command_timeout_) &&
+           reference_within_limits(
+               {r.position.x, r.position.y, r.position.z},
+               {r.velocity.x, r.velocity.y, r.velocity.z},
+               {r.acceleration.x, r.acceleration.y, r.acceleration.z},
+               r.yaw, r.yaw_rate, lower_, upper_, speed_, horizontal_, vertical_, yaw_rate_limit_);
+  }
+
+  bool battery_ok() {
+    if (backend_ != "hardware")
+      return true;
+    return battery_ && age(battery_received_) <= battery_timeout_ &&
+           uam_core::sample_is_fresh(now().seconds(), battery_->timestamp * 1e-6,
+                                     battery_timeout_) &&
+           battery_values_healthy(battery_->connected, battery_->warning, battery_->faults,
+                                  battery_->is_powering_off, battery_->voltage_v,
+                                  battery_->remaining, minimum_battery_, abort_on_low_battery_warning_,
+                                  abort_on_battery_charge_warning_, master_low_battery_abort_);
+  }
+
+  bool forwarding() const {
+    return phase_ == Phase::position || phase_ == Phase::acceleration || phase_ == Phase::tracking;
+  }
+
   // construct a PX4 command request with explicit source and destination IDs
   // timestamps are ROS/system time in microseconds for the pinned DDS setup
   void send_command(uint16_t code, float p1 = 0, float p2 = 0) {
@@ -266,7 +351,7 @@ private:
       return true;
     }
     if (action == "land") {
-      if (phase_ == Phase::position || phase_ == Phase::acceleration) {
+      if (forwarding()) {
         land("Supervisor requested landing");
         message = "Landing requested";
         return true;
@@ -276,6 +361,10 @@ private:
     }
     if (!status_ok() || !state_ok() || age(lease_) > lease_timeout_) {
       message = "Fresh state/status and supervisor lease required";
+      return false;
+    }
+    if (!battery_ok()) {
+      message = "Fresh healthy battery required (charge, warning, faults, connection)";
       return false;
     }
     if (status_->failsafe) {
@@ -326,7 +415,24 @@ private:
     }
 
     // switch control level only after we have a fresh command from our controller
-    if (action == "acceleration" && phase_ == Phase::position &&
+    if (action == "track" && tracking_mode_ == "px4_tracking" &&
+        phase_ == Phase::position && reference_ok() &&
+        status_->arming_state == Status::ARMING_STATE_ARMED &&
+        status_->nav_state == Status::NAVIGATION_STATE_OFFBOARD) {
+      // the controller captured its initial hold from the current estimate
+      // reject an unexpected jump at this first handover, even if inside the workspace
+      const Vector error{reference_->position.x - state_->position.x,
+                         reference_->position.y - state_->position.y,
+                         reference_->position.z - state_->position.z};
+      if (uam_core::magnitude(error) >= 0.15) {
+        message = "Initial reference must be near the current estimate";
+        return false;
+      }
+      phase_ = Phase::tracking;
+      message = "PX4 trajectory tracking enabled";
+      return true;
+    }
+    if (action == "acceleration" && tracking_mode_ == "external_pd" && phase_ == Phase::position &&
         status_->arming_state == Status::ARMING_STATE_ARMED &&
         status_->nav_state == Status::NAVIGATION_STATE_OFFBOARD &&
         command_ok()) {
@@ -348,7 +454,7 @@ private:
         0.1;
     last_ros_ = ros;
     last_tick_ = steady;
-    if (phase_ == Phase::position || phase_ == Phase::acceleration) {
+    if (forwarding()) {
       // if PX4/operator selects another mode, relinquish rather than fight it
       if (status_ok() &&
           status_->nav_state == Status::NAVIGATION_STATE_OFFBOARD)
@@ -357,10 +463,13 @@ private:
           status_->nav_state != Status::NAVIGATION_STATE_OFFBOARD) {
         phase_ = Phase::fault;
         reason_ = "PX4 left offboard; authority relinquished";
+      } else if (!battery_ok()) {
+        land("Battery missing, stale, low, or reporting a warning/fault");
       } else if (jumped || !status_ok() || !state_ok() ||
                  state_->frame_epoch != epoch_ ||
                  age(lease_) > lease_timeout_ ||
-                 (phase_ == Phase::acceleration && !command_ok())) {
+                 (phase_ == Phase::acceleration && !command_ok()) ||
+                 (phase_ == Phase::tracking && !reference_ok())) {
         land("State/command/lease expired, reset, or clock changed");
       } else if (status_->failsafe) {
         phase_ = Phase::fault;
@@ -390,8 +499,7 @@ private:
         last_land_request_ = steady;
       }
     }
-    if (enabled_ &&
-        (phase_ == Phase::position || phase_ == Phase::acceleration))
+    if (enabled_ && forwarding())
       publish_setpoint();
 
     // publish a human-readable phase for the supervisor and the experiment log
@@ -405,6 +513,9 @@ private:
       break;
     case Phase::acceleration:
       status.data = "acceleration";
+      break;
+    case Phase::tracking:
+      status.data = "tracking";
       break;
     case Phase::landing:
       status.data = "landing";
@@ -425,7 +536,7 @@ private:
     mode.timestamp = timestamp;
 
     // these flags tell PX4 which control level the accompanying setpoint uses
-    mode.position = phase_ == Phase::position;
+    mode.position = phase_ == Phase::position || phase_ == Phase::tracking;
     mode.acceleration = phase_ == Phase::acceleration;
     px4_msgs::msg::TrajectorySetpoint setpoint{};
     setpoint.timestamp = timestamp;
@@ -443,6 +554,22 @@ private:
         setpoint.position[i] = static_cast<float>(ned[i]);
       setpoint.yaw = static_cast<float>(enu_yaw_to_ned(yaw_));
       setpoint.yawspeed = 0;
+    } else if (phase_ == Phase::tracking) {
+      const auto &r = *reference_;
+      // ENU x/east becomes NED y/east, ENU y/north becomes NED x/north
+      // up becomes down, and the same world-frame mapping applies to p, v, and a
+      const auto p = ned_to_enu({r.position.x, r.position.y, r.position.z});
+      const auto v = ned_to_enu({r.velocity.x, r.velocity.y, r.velocity.z});
+      const auto a = ned_to_enu({r.acceleration.x, r.acceleration.y, r.acceleration.z});
+      for (unsigned i = 0; i < 3; ++i) {
+        setpoint.position[i] = static_cast<float>(p[i]);
+        setpoint.velocity[i] = static_cast<float>(v[i]);
+        // future bounded learned compensation belongs before validation here
+        // today this is only the analytic trajectory feedforward, with no PD added
+        setpoint.acceleration[i] = static_cast<float>(a[i]);
+      }
+      setpoint.yaw = static_cast<float>(enu_yaw_to_ned(r.yaw));
+      setpoint.yawspeed = static_cast<float>(-r.yaw_rate);
     } else {
       const auto &c = *acceleration_;
       const auto ned =
@@ -461,7 +588,12 @@ private:
 
   // configuration, phase, cached inputs, and watchdog timestamps persist between callbacks
   bool enabled_, seen_offboard_{false};
-  std::string backend_, reason_;
+  std::string backend_, reason_, tracking_mode_;
+  double battery_timeout_, minimum_battery_;
+  bool master_low_battery_abort_;
+  bool abort_on_low_battery_warning_;
+  bool abort_on_battery_charge_warning_;
+  uint8_t battery_id_{};
   uint8_t target_{};
   uint32_t epoch_{};
   double height_, timeout_, command_timeout_, lease_timeout_, horizontal_,
@@ -472,12 +604,17 @@ private:
   Status::ConstSharedPtr status_;
   Land::ConstSharedPtr land_;
   Acceleration::ConstSharedPtr acceleration_;
+  Reference::ConstSharedPtr reference_;
+  Battery::ConstSharedPtr battery_;
+  Clock::time_point reference_received_{}, battery_received_{};
   Clock::time_point state_received_{}, status_received_{}, land_received_{},
       command_received_{}, lease_{}, prepared_{}, last_tick_{},
       landing_started_{}, last_land_request_{};
 
   // ros handles must remain owned by the node to keep communication active
   rclcpp::Subscription<State>::SharedPtr state_sub_;
+  rclcpp::Subscription<Reference>::SharedPtr reference_sub_;
+  rclcpp::Subscription<Battery>::SharedPtr battery_sub_;
   rclcpp::Subscription<Status>::SharedPtr status_sub_;
   rclcpp::Subscription<Land>::SharedPtr land_sub_;
   rclcpp::Subscription<Ack>::SharedPtr ack_sub_;

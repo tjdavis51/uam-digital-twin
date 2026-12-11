@@ -1,5 +1,8 @@
+trajectory_frame: lab_frd
+tracking_mode: px4_tracking
+
 # sitl profile, 03_move_y
-# motion is world-frame ENU; every move starts and ends at rest
+# motion and bounds use lab-style X/Y/Z (Z down); every move starts and ends at rest
 /**:
   ros__parameters:
     use_sim_time: false
@@ -8,11 +11,11 @@
     minimum_position_m:
     - -5.0
     - -5.0
-    - -0.5
+    - -5.0
     maximum_position_m:
     - 5.0
     - 5.0
-    - 5.0
+    - 0.5
     maximum_speed_m_s: 2.0
     horizontal_acceleration_m_s2: 1.0
     vertical_acceleration_m_s2: 1.0
@@ -36,6 +39,9 @@ command_adapter:
     target_system: 1
     takeoff_height_m: 1.0
     lease_timeout_s: 1.0
+    battery_timeout_s: 2.0
+    minimum_battery_remaining: 0.25
+    battery_id: 1
     maximum_yaw_rate_rad_s: 0.5
 experiment_runner:
   ros__parameters:

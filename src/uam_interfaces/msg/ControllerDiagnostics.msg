@@ -16,3 +16,8 @@ float64 state_age_s
 float64 reference_age_s
 bool command_valid
 string rejection_reason
+
+# identifies the feedback owner; px4_tracking does not run external PD
+string tracking_mode
+# reserved compensation insertion point, zero until a learning path is implemented
+geometry_msgs/Vector3 learned_acceleration_correction

@@ -14,3 +14,6 @@ string segment_id
 string trajectory_type
 float64 duration_s
 bool segment_complete
+
+# identifies the feedback owner; px4_tracking does not run external PD
+string tracking_mode

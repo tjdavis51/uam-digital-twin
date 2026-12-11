@@ -1,10 +1,12 @@
-// this is the ROS wrapper around TJ's controller. The equations stay in
-// uam_core. We sample a reference, calculate a request, then limit it before
-// publishing
+// this node owns trajectory timing and selects who closes the feedback loop
+// PX4 tracking publishes references, while external PD also publishes acceleration commands
+// the numerical trajectory and PD equations stay in uam_core
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <memory>
 #include <rclcpp/rclcpp.hpp>
+#include <rcl_interfaces/msg/parameter_descriptor.hpp>
 #include <std_msgs/msg/string.hpp>
 #include <std_srvs/srv/trigger.hpp>
 #include <uam_core/core.hpp>
@@ -15,6 +17,7 @@
 #include <uam_interfaces/msg/trajectory_reference.hpp>
 #include <vector>
 #include <uam_interfaces/srv/start_segment.hpp>
+#include <uam_interfaces/srv/retreat_early.hpp>
 
 namespace uam_control {
 
@@ -28,6 +31,7 @@ class ControllerNode : public rclcpp::Node {
   using Reference = uam_interfaces::msg::TrajectoryReference;
   using Diagnostics = uam_interfaces::msg::ControllerDiagnostics;
   using StartSegment = uam_interfaces::srv::StartSegment;
+  using RetreatEarly = uam_interfaces::srv::RetreatEarly;
   using Trigger = std_srvs::srv::Trigger;
   using Clock = std::chrono::steady_clock;
 
@@ -36,12 +40,21 @@ public:
     if (get_parameter("use_sim_time").as_bool())
       throw std::invalid_argument("v1 uses system time");
 
+    // keep the old mode available for direct node users and explicit comparisons
+    // experiment profiles select px4_tracking through the shared launch file
+    rcl_interfaces::msg::ParameterDescriptor mode_description;
+    mode_description.read_only = true;
+    tracking_mode_ = declare_parameter<std::string>(
+        "tracking_mode", "external_pd", mode_description);
+    if (tracking_mode_ != "external_pd" && tracking_mode_ != "px4_tracking")
+      throw std::invalid_argument("Unknown tracking_mode");
+
     // read the configuration once at startup and construct the PD controller
     // each gain vector has one value for x, y, and z
     const auto kp = vector_parameter("kp", {1.0, 1.0, 1.0});
     const auto kv = vector_parameter("kv", {1.5, 1.5, 1.5});
-    controller_ =
-        std::make_unique<uam_core::PdController>(uam_core::PdConfig{kp, kv});
+    if (tracking_mode_ == "external_pd")
+      controller_ = std::make_unique<uam_core::PdController>(uam_core::PdConfig{kp, kv});
 
     // these bounds describe the allowed workspace in the normalized ENU frame
     lower_ = vector_parameter("minimum_position_m", {-5, -5, -0.5});
@@ -121,6 +134,24 @@ public:
                std::shared_ptr<StartSegment::Response> response) {
           start_segment(*request, *response);
         });
+    retreat_service_ = create_service<RetreatEarly>(
+        "/uam/controller/retreat_early",
+        [this](const std::shared_ptr<RetreatEarly::Request> request,
+               std::shared_ptr<RetreatEarly::Response> response) {
+          auto *path = dynamic_cast<uam_core::ApproachRetreatTrajectory *>(trajectory_.get());
+          const auto now_ns = now().nanoseconds();
+          if (!active_ || !path || !state_ok() || state_->frame_epoch != epoch_ ||
+              request->frame_epoch != epoch_ || request->segment_id != segment_id_ ||
+              request->valid_until_ns <= now_ns || request->valid_until_ns > now_ns + 100000000) {
+            response->message = "Expected a fresh request for the active approach segment";
+            return;
+          }
+          const double elapsed = std::chrono::duration<double>(Clock::now() - started_).count();
+          response->success = path->request_early_retreat(elapsed, horizontal_, vertical_);
+          response->message = response->success
+              ? "Early retreat accepted; braking duration " + std::to_string(path->brake_duration_s()) + " s"
+              : "Continuing scheduled trajectory";
+        });
 
     // stopping means no more controller commands, not a zero acceleration command
     // the supervisor requests landing separately through the PX4 adapter
@@ -176,6 +207,13 @@ private:
       response.message = "Settle at the previous endpoint before starting another segment";
       return;
     }
+    const auto motion_within_limits = [this](const uam_core::Vec3 &delta, double duration) {
+      const double peak_speed = 1.875 * uam_core::magnitude(delta) / duration;
+      const double factor = (10 * std::sqrt(3.0) / 3) / duration / duration;
+      return std::isfinite(factor) && std::isfinite(peak_speed) && peak_speed <= speed_ &&
+             factor * std::hypot(delta[0], delta[1]) < horizontal_ &&
+             factor * std::abs(delta[2]) < vertical_;
+    };
     std::unique_ptr<uam_core::Trajectory> next;
     try {
       if (request.trajectory_type == "hold") {
@@ -186,16 +224,29 @@ private:
         next = std::make_unique<uam_core::HoldTrajectory>(
             uam_core::HoldConfig{endpoint_, yaw_, request.duration_s});
       } else if (request.trajectory_type == "smooth_move") {
-        const double peak_speed = 1.875 * uam_core::magnitude(displacement) / request.duration_s;
-        const double factor = (10 * std::sqrt(3.0) / 3) / request.duration_s / request.duration_s;
-        if (!std::isfinite(factor) || !std::isfinite(peak_speed) || peak_speed > speed_ ||
-            factor * std::hypot(displacement[0], displacement[1]) >= horizontal_ ||
-            factor * std::abs(displacement[2]) >= vertical_) {
+        if (!motion_within_limits(displacement, request.duration_s)) {
           response.message = "Reference exceeds speed or acceleration limits";
           return;
         }
         next = std::make_unique<uam_core::SmoothTranslationTrajectory>(
             uam_core::SmoothTranslationConfig{endpoint_, end, request.duration_s, yaw_});
+      } else if (request.trajectory_type == "approach_retreat") {
+        const uam_core::Vec3 turnaround{request.turnaround.x, request.turnaround.y, request.turnaround.z};
+        if (end != endpoint_ || turnaround == endpoint_ || !uam_core::finite_vector(turnaround) ||
+            !uam_core::inside_box(turnaround, lower_, upper_) ||
+            !std::isfinite(request.retreat_duration_s) || request.retreat_duration_s <= 0) {
+          response.message = "Approach and retreat require a bounded turnaround and return to the start";
+          return;
+        }
+        const uam_core::Vec3 approach{turnaround[0] - end[0], turnaround[1] - end[1],
+                                      turnaround[2] - end[2]};
+        // both legs travel the same distance, so check the shorter leg's peaks
+        if (!motion_within_limits(approach, std::min(request.duration_s, request.retreat_duration_s))) {
+          response.message = "Reference exceeds speed or acceleration limits";
+          return;
+        }
+        next = std::make_unique<uam_core::ApproachRetreatTrajectory>(
+            end, turnaround, request.duration_s, request.retreat_duration_s, yaw_);
       } else {
         response.message = "Unknown trajectory type";
         return;
@@ -258,6 +309,7 @@ private:
     // a rejected update still gets a diagnostic message, but never a usable command
     Diagnostics d;
     d.header.stamp = now();
+    d.tracking_mode = tracking_mode_;
     d.command_valid = false;
     d.rejection_reason = reason;
     diagnostics_pub_->publish(d);
@@ -316,21 +368,46 @@ private:
       return;
     }
     const auto &sample = *sampled.value;
-    auto computed = controller_->compute(actual, sample);
-    if (computed.status != uam_core::Status::ok || !computed.value) {
-      fail("PD calculation failed");
+    // the trajectory must remain internally consistent, so reject an invalid
+    // sample rather than clipping position, velocity, and acceleration separately
+    if (!uam_core::inside_box(sample.position, lower_, upper_) ||
+        uam_core::magnitude(sample.velocity) > speed_ ||
+        std::hypot(sample.acceleration[0], sample.acceleration[1]) > horizontal_ + 1e-6 ||
+        std::abs(sample.acceleration[2]) > vertical_ + 1e-6) {
+      fail("Reference exceeded bounds/speed/acceleration");
       return;
     }
-    const auto &output = *computed.value;
+    uam_core::PdOutput output{};
+    if (tracking_mode_ == "external_pd") {
+      auto computed = controller_->compute(actual, sample);
+      if (computed.status != uam_core::Status::ok || !computed.value) {
+        fail("PD calculation failed");
+        return;
+      }
+      output = *computed.value;
+    } else {
+      // PX4 owns feedback in this mode, so these are reference diagnostics
+      // no external proportional or derivative term is added to the feedforward
+      for (unsigned i = 0; i < 3; ++i) {
+        output.position_error[i] = sample.position[i] - actual.position[i];
+        output.velocity_error[i] = sample.velocity[i] - actual.velocity[i];
+      }
+      output.feedforward = sample.acceleration;
+      output.acceleration = sample.acceleration;
+      output.yaw = sample.yaw;
+      output.yaw_rate = sample.yaw_rate;
+    }
     // keep both versions: the math result is useful for analysis, while only
     // the bounded command is offered to the aircraft adapter
-    const auto bounded = uam_core::limit_acceleration(output.acceleration,
-                                                      horizontal_, vertical_);
+    const auto bounded = tracking_mode_ == "external_pd"
+        ? uam_core::limit_acceleration(output.acceleration, horizontal_, vertical_)
+        : sample.acceleration;
     const auto stamp = now();
     const auto expiry = stamp + rclcpp::Duration::from_seconds(ttl_);
     // ids let us match a command to the exact state and reference later
     // expiry prevents an old command from being reused indefinitely
     Reference ref;
+    ref.tracking_mode = tracking_mode_;
     ref.header.stamp = stamp;
     ref.header.frame_id = "odom";
     ref.sequence_id = ++sequence_;
@@ -359,11 +436,14 @@ private:
     command.acceleration = vector_message(output.acceleration);
     command.yaw = output.yaw;
     command.yaw_rate = output.yaw_rate;
-    requested_pub_->publish(command);
+    if (tracking_mode_ == "external_pd")
+      requested_pub_->publish(command);
     command.acceleration = vector_message(bounded);
-    limited_pub_->publish(command);
+    if (tracking_mode_ == "external_pd")
+      limited_pub_->publish(command);
     Diagnostics d;
     d.header = ref.header;
+    d.tracking_mode = tracking_mode_;
 
     // include the individual PD terms so plots can explain where a command came from
     d.command_sequence_id = sequence_;
@@ -392,7 +472,7 @@ private:
   uam_core::Vec3 lower_, upper_, start_{}, endpoint_{};
   double horizontal_, vertical_, speed_, timeout_, ttl_, yaw_{}, last_ros_{};
   bool active_{false};
-  std::string segment_id_, trajectory_type_;
+  std::string segment_id_, trajectory_type_, tracking_mode_;
   std::string fault_;
   uint32_t epoch_{};
   uint64_t sequence_{};
@@ -409,6 +489,7 @@ private:
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr status_pub_;
   rclcpp::Service<Trigger>::SharedPtr hold_service_, stop_service_;
   rclcpp::Service<StartSegment>::SharedPtr segment_service_;
+  rclcpp::Service<RetreatEarly>::SharedPtr retreat_service_;
   rclcpp::TimerBase::SharedPtr timer_;
 };
 } // namespace uam_control

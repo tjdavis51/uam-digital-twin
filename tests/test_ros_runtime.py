@@ -96,19 +96,21 @@ class ControllerRuntimeTest(unittest.TestCase):
 
 
     # verify segment identity, endpoint continuity, rejection, and completion on the real node
-    def test_xyz_sequence(self):
-        from uam_interfaces.srv import StartSegment
+    def run_xyz_sequence(self, mode):
+        from uam_interfaces.srv import RetreatEarly, StartSegment
         from uam_interfaces.msg import TrajectoryReference
         self.assertNotEqual(os.environ.get('ROS_DOMAIN_ID', '0'), '0')
         rclpy.init()
         node = Node('segment_test')
         publisher = node.create_publisher(EstimatedState, '/uam/state', 10)
-        references = []
+        references, commands = [], []
+        node.create_subscription(AccelerationYawCommand, "/uam/command/limited", commands.append, 10)
         node.create_subscription(TrajectoryReference, '/uam/reference', references.append, 10)
-        process = subprocess.Popen(['ros2', 'run', 'uam_control', 'controller_node'],
+        process = subprocess.Popen(['ros2', 'run', 'uam_control', 'controller_node', '--ros-args', '-p', f'tracking_mode:={mode}'],
                                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, start_new_session=True)
         hold = node.create_client(Trigger, '/uam/controller/hold')
         segment = node.create_client(StartSegment, '/uam/controller/start_segment')
+        retreat = node.create_client(RetreatEarly, '/uam/controller/retreat_early')
         state = EstimatedState()
         state.header.frame_id = 'odom'
         state.child_frame_id = 'base_link'
@@ -171,8 +173,53 @@ class ControllerRuntimeTest(unittest.TestCase):
             self.assertTrue(call(segment, request('hold-end', [.1,-.1,1.05], .2, 'hold')).success)
             pump(.3)
             self.assertAlmostEqual(references[-1].position.x, .1, msg='do not recapture noisy state')
+            maneuver = request('approach-retreat', [.1,-.1,1.05], 1., 'approach_retreat')
+            maneuver.turnaround.x, maneuver.turnaround.y, maneuver.turnaround.z = .2, -.1, 1.05
+            maneuver.retreat_duration_s = .01
+            self.assertFalse(call(segment, maneuver).success)
+            maneuver.retreat_duration_s = 1.
+            self.assertTrue(call(segment, maneuver).success)
+            pump(1.25)
+            self.assertEqual(references[-1].segment_id, 'approach-retreat')
+            self.assertFalse(references[-1].segment_complete)
+            self.assertLess(references[-1].velocity.x, 0)
+            pump(1.)
+            self.assertTrue(references[-1].segment_complete)
+            self.assertAlmostEqual(references[-1].position.x, .1)
+            self.assertTrue(retreat.wait_for_service(timeout_sec=5))
+            maneuver.segment_id = 'early-retreat'
+            maneuver.duration_s = 2.
+            self.assertTrue(call(segment, maneuver).success)
+            trigger = RetreatEarly.Request()
+            trigger.segment_id = maneuver.segment_id
+            trigger.frame_epoch = 7
+            trigger.valid_until_ns = node.get_clock().now().nanoseconds - 1
+            self.assertFalse(call(retreat, trigger).success)
+            # Trigger inside the last 0.4 s, where the old controller declined.
+            deadline = time.monotonic() + 3.
+            while time.monotonic() < deadline and (
+                    references[-1].segment_id != 'early-retreat' or references[-1].trajectory_time_s < 1.68):
+                pump(.01)
+            self.assertEqual(references[-1].segment_id, 'early-retreat')
+            self.assertGreaterEqual(references[-1].trajectory_time_s, 1.68)
+            trigger.valid_until_ns = node.get_clock().now().nanoseconds + 90_000_000
+            response = call(retreat, trigger)
+            self.assertTrue(response.success, response.message)
+            self.assertLess(float(response.message.split()[-2]), .4)
+            pump(.55)
+            self.assertEqual(references[-1].segment_id, 'early-retreat')
+            self.assertFalse(references[-1].segment_complete)
+            self.assertLess(references[-1].velocity.x, 0)
+            pump(1.)
+            self.assertTrue(references[-1].segment_complete)
+            self.assertAlmostEqual(references[-1].position.x, .1)
             self.assertTrue(call(segment, request('return', [0,0,1])).success)
             pump(2.2)
+            self.assertEqual(references[-1].tracking_mode, mode)
+            if mode == 'px4_tracking':
+                self.assertEqual(commands, [], 'PX4 tracking must not publish PD commands')
+            else:
+                self.assertGreater(len(commands), 0)
             self.assertEqual(references[-1].segment_id, 'return')
             self.assertTrue(references[-1].segment_complete)
             self.assertAlmostEqual(references[-1].position.x, 0)
@@ -181,6 +228,13 @@ class ControllerRuntimeTest(unittest.TestCase):
             process.communicate(timeout=10)
             node.destroy_node()
             rclpy.shutdown()
+
+
+    def test_xyz_sequence_external_pd(self):
+        self.run_xyz_sequence('external_pd')
+
+    def test_xyz_sequence_px4_tracking(self):
+        self.run_xyz_sequence('px4_tracking')
 
 
     # stand in for PX4 status and inspect the adapter outputs without an aircraft

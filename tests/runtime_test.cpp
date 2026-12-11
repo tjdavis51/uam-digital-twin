@@ -2,6 +2,7 @@
 #include <limits>
 #include <stdexcept>
 #include <uam_core/runtime.hpp>
+#include <uam_px4/command_checks.hpp>
 #include <uam_px4/frame_conversions.hpp>
 
 
@@ -81,6 +82,42 @@ int main() {
     for (unsigned j = 0; j < 3; ++j)
       near(expected[j], actual[j]);
   }
+  // trajectory limits check the vector norm, not each axis independently
+  const Vector lower{-1, -1, -1}, upper{1, 1, 1};
+  auto valid = [&](Vector p, Vector v, Vector a, double yaw = 0, double rate = 0) {
+    return reference_within_limits(p, v, a, yaw, rate, lower, upper, 1, 1, 1, .5);
+  };
+  check(valid({.2,.3,.4}, {.2,-.3,.4}, {.2,.3,-.4}));
+  check(!valid({1.1,0,0}, {}, {}));
+  check(!valid({}, {.8,.8,0}, {}));
+  check(!valid({}, {}, {.8,.8,0}));
+  check(!valid({}, {}, {0,0,-1.1}));
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  check(!valid({}, {nan,0,0}, {}));
+  check(!valid({}, {}, {nan,0,0}));
+  check(!valid({}, {}, {}, nan));
+  check(!valid({}, {}, {}, 0, .6));
+  for (unsigned warning : {1u, 2u, 3u}) {
+    check(battery_values_healthy(true, warning, 0, false, 16, .2, .15, true, false));
+    check(!battery_values_healthy(true, warning, 0, false, 16, .14, .15, true, false));
+    check(!battery_values_healthy(true, warning, 1, false, 16, .2, .15, true, false));
+  }
+  for (unsigned warning : {4u, 6u, 7u, 255u})
+    check(!battery_values_healthy(true, warning, 0, false, 16, .2, .15, true, false));
+  check(battery_values_healthy(true, 0, 0, false, 16, .8, .25));
+  check(!battery_values_healthy(true, 1, 0, false, 16, .8, .15));
+  check(battery_values_healthy(true, 1, 0, false, 16, .15, .15, false));
+  check(!battery_values_healthy(true, 1, 0, false, 16, .149, .15, false));
+  for (unsigned warning : {2u, 3u, 4u, 6u, 7u, 255u})
+    check(!battery_values_healthy(true, warning, 0, false, 16, .8, .15, false));
+  check(!battery_values_healthy(true, 1, 1, false, 16, .8, .15, false));
+  check(!battery_values_healthy(false, 1, 0, false, 16, .8, .15, false));
+  check(!battery_values_healthy(true, 3, 0, false, 14, .8, .25));
+  check(!battery_values_healthy(true, 0, 0, false, 16, -.1, .25));
+  check(!battery_values_healthy(true, 0, 0, false, 16, nan, .25));
+  check(!battery_values_healthy(true, 0, 1, false, 16, .8, .25));
+  check(!battery_values_healthy(false, 0, 0, false, 16, .8, .25));
+  check(!battery_values_healthy(true, 0, 0, true, 16, .8, .25));
   using namespace uam_core;
 
   // the horizontal vector {3,4} has length 5, so a limit of 2 scales it by 2/5

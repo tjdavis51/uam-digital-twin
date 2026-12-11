@@ -81,6 +81,91 @@ SmoothTranslationTrajectory::SmoothTranslationTrajectory(SmoothTranslationConfig
   if (!valid(c)) throw std::invalid_argument("Invalid smooth-translation configuration");
 }
 
+ApproachRetreatTrajectory::ApproachRetreatTrajectory(const Vec3& start, const Vec3& turnaround,
+                                                     double approach_duration_s,
+                                                     double retreat_duration_s, double yaw)
+    : approach_({start, turnaround, approach_duration_s, yaw}),
+      retreat_({turnaround, start, retreat_duration_s, yaw}) {
+  if (!std::isfinite(duration_s())) throw std::invalid_argument("Invalid combined trajectory duration");
+}
+
+namespace {
+constexpr double maximum_brake_s = 0.4;
+// Reserve at least two nominal 50 Hz reference updates for the transition.
+constexpr double minimum_brake_s = 0.04;
+}
+
+double ApproachRetreatTrajectory::duration_s() const {
+  return (brake_start_s_ ? *brake_start_s_ + brake_duration_s_ : approach_.duration_s()) +
+         retreat_.duration_s();
+}
+
+bool ApproachRetreatTrajectory::request_early_retreat(double elapsed_s,
+                                                       double horizontal_limit,
+                                                       double vertical_limit) {
+  const double duration = approach_.duration_s();
+  if (brake_start_s_ || !std::isfinite(elapsed_s) || elapsed_s < 0)
+    return false;
+  const double brake = std::min(maximum_brake_s, duration - elapsed_s);
+  if (brake < minimum_brake_s)
+    return false;
+  const auto start = *approach_.sample(0).value;
+  const auto end = *approach_.sample(duration).value;
+  const Vec3 delta{end.position[0] - start.position[0], end.position[1] - start.position[1],
+                   end.position[2] - start.position[2]};
+  // Bound acceleration over the part of the quintic the braking clock will
+  // actually visit. Its rate is at most one, and its acceleration is bounded
+  // by 1.5 / brake, so the chain rule gives a conservative combined bound.
+  const double stop_time = elapsed_s + brake / 2;
+  const double lo = elapsed_s / duration, hi = stop_time / duration;
+  const double speed_phase = std::clamp(0.5, lo, hi);
+  const double speed_shape = speed_phase * (1 - speed_phase);
+  const auto acceleration_shape = [](double phase) {
+    return std::abs(60 * phase * (1 - phase) * (1 - 2 * phase));
+  };
+  const double extremum = std::sqrt(3.0) / 6;
+  const double acceleration_peak = std::max({
+      acceleration_shape(lo), acceleration_shape(hi),
+      acceleration_shape(std::clamp(0.5 - extremum, lo, hi)),
+      acceleration_shape(std::clamp(0.5 + extremum, lo, hi))});
+  const double factor = acceleration_peak / duration / duration +
+                        30 * speed_shape * speed_shape / duration * 1.5 / brake;
+  if (!(factor * std::hypot(delta[0], delta[1]) < horizontal_limit &&
+        factor * std::abs(delta[2]) < vertical_limit))
+    return false;
+  const auto stop = *approach_.sample(stop_time).value;
+  retreat_ = SmoothTranslationTrajectory({stop.position, start.position, retreat_.duration_s(), start.yaw});
+  brake_start_s_ = elapsed_s;
+  brake_duration_s_ = brake;
+  return true;
+}
+
+Result<TrajectorySample> ApproachRetreatTrajectory::sample_impl(double elapsed_s) const {
+  if (!brake_start_s_) {
+    if (elapsed_s < approach_.duration_s()) return approach_.sample(elapsed_s);
+    return retreat_.sample(elapsed_s - approach_.duration_s());
+  }
+  const double since_brake = elapsed_s - *brake_start_s_;
+  if (since_brake < 0) return approach_.sample(elapsed_s);
+  if (since_brake >= brake_duration_s_)
+    return retreat_.sample(since_brake - brake_duration_s_);
+
+  // Smoothly slow the approach clock from full speed to zero before reversing.
+  const double s = since_brake / brake_duration_s_;
+  const double rate = (1 - s) * (1 - s) * (1 + 2 * s);
+  const double acceleration = 6 * s * (s - 1) / brake_duration_s_;
+  const double clock = *brake_start_s_ + brake_duration_s_ * s * (1 - s*s + 0.5*s*s*s);
+  auto result = approach_.sample(clock);
+  if (result.value) {
+    for (unsigned i = 0; i < 3; ++i) {
+      auto &sample = *result.value;
+      sample.acceleration[i] = sample.acceleration[i] * rate * rate + sample.velocity[i] * acceleration;
+      sample.velocity[i] *= rate;
+    }
+  }
+  return result;
+}
+
 // constructor definition for PD controller
 PdController::PdController(PdConfig c) : config_(c) {
   // if the config is not valid it throws the error with tip

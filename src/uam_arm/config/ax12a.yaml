@@ -1,0 +1,13 @@
+arm:
+  ros__parameters:
+    backend: ax12a
+    # reference sweep was approximately 60 to 240 servo degrees
+    minimum_positions_rad: [-1.5662, -1.5662, -1.5662]
+    maximum_positions_rad: [1.56, 1.56, 1.56]
+    maximum_speed_rad_s: 0.3
+    servo_ids: [7, 16, 19]
+    baud_rate: 1000000
+    zero_ticks: [512, 512, 512]
+    directions: [1, 1, 1]
+    # pass the bench or Pi adapter path explicitly at launch
+    device: ''
